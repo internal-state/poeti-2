@@ -28,7 +28,7 @@ Built as the next evolution of [Poeti (600K)](https://github.com/internal-state/
 - **Optional native vitality tokens (`warm`, `quiet`, `fading`):** Omitting them defaults naturally to `warm`; passing `quiet` or `fading` natively shifts her tempo, dynamics, and texture toward a soft `60 BPM` nocturne.
 
 ## Architecture & Vocabulary
-- **Parameters:** `5,134,304` exact (`10,268,648` bytes / `10.27 MB` in `poeti_2_f16.bin`, `10,275,488` bytes / `10.28 MB` in FP16 `poeti_2.safetensors`)
+- **Parameters:** `5,134,304` exact (`10,268,648` bytes / `10.27 MB` in `poeti_2_f16.bin`, `10,275,424` bytes / `10.28 MB` in FP16 `poeti_2.safetensors`)
 - **Backbone:** 8-layer decoder-only Transformer (`n_head=8`, `d_model=224`, `d_ff=608`, `max_seq_len=512`, `rope_theta=10000.0`, RoPE, Pre-norm RMSNorm, SwiGLU, tied embeddings, zero bias)
 - **Unified Vocabulary (`1,144` tokens):**
   - `0..1023` (`1,024` tokens): Poeti byte-level BPE English text vocabulary (`<|bos|>`, `<|eos|>`, `<|pad|>`, `<|reply_text|>`, `<|user_text|>`, plus 1,019 BPE tokens)
@@ -37,22 +37,22 @@ Built as the next evolution of [Poeti (600K)](https://github.com/internal-state/
   - `1139..1143` (`5` tokens): Reserved alignment padding (`1,024 + 8 + 107 + 5 = 1,144`)
 - **Binary Format (`poeti_2_f16.bin`):** 40-byte little-endian header (`COMP`, `v1`, `q16`, dimensions, `rope_theta`) followed by flat IEEE-754 float16 weights matching `poeti_2.safetensors` bit-for-bit.
 
-## Training & Data Provenance
+## Training & Data Provenance (v2.1)
 *Open-weight release; curated raw training JSONL held privately.*
-1. **Stage 1 (Joint Pretraining):** 15.64M tokens blending Public Domain / CC0 Broad Classical Piano masterworks (filtered PDMX classical repertoire, `12.1M` tokens, zero lyrics/hymns/drills) with Poeti's curated English poetry corpus (`9,051` train / `774` val examples: public-domain classics + Apache-2.0 Qwen2.5-32B-Instruct distilled plain-English conversational poetry).
-2. **Stage 2 (Multimodal Dialogue & Cross-Modal Alignment):** 86,645 sequences (`10.3M` tokens) balancing two-pianist call-and-response (`43,000` pairs), text-to-poem+piano (`39,445` pairs matched across 5 musical axes from 19,671 flowing real-composer 4-bar classical phrases), and silence miniatures (`4,200` pieces), trained with a zero-inference-cost **Layer-4 symmetric InfoNCE contrastive loss** aligning independently pooled text and piano representations.
+1. **Stage 1 (Joint Pretraining):** 16.67M tokens blending Public Domain / CC0 Broad Classical Piano masterworks (filtered PDMX classical repertoire, `12.1M` tokens, zero lyrics/hymns/drills) with Poeti 2.1's expanded plain-English poetry corpus (`15,214` conversational train / `1,202` val pairs + `1,110` standalone stanzas: verified pre-1931 Project Gutenberg Public Domain human lyric poetry across 44 poets + Apache-2.0 Qwen2.5-32B-Instruct reverse-prompted & targeted conversational poetry).
+2. **Stage 2 (Multimodal Dialogue & Cross-Modal Alignment):** 86,370 sequences (`10.5M` tokens) balancing two-pianist call-and-response (`43,000` pairs), text-to-poem+piano (`38,970` pairs matched across 5 musical axes from 23,021 flowing real-composer 4-bar classical phrases with tightened sad/hard-day/anxious tempo & mode calibration), and silence miniatures (`4,400` pieces), trained with a **training-only Layer-4 CLIP linear projection head (`224 → 128`, discarded at export — zero extra inference params)** for symmetric InfoNCE alignment so cross-modal mood geometry doesn't compress conversational prompt specificity.
 
 ## Verified Metrics & Honest Limitations
 Evaluated locally on unseen English prompts and unseen melodies (no training leakage):
-- **Cross-Runtime Parity:** Max absolute logit difference across JS (`web/poeti2.js`), C (`src/poeti2_infer.c`), and PyTorch (`src/model.py`): **`< 3.5e-5`** across the full 512-token context (`2.86e-6` JS vs. PyTorch on a 20-token prompt).
-- **Music → Pure Classical Piano:** `20/20 (100%)` BPM lock, `20/20 (100%)` `<REM_k>` proportional length lock, `15/20 (75%)` exact key+mode lock, **`10/10 (100%)` raw zero-mask** clean endings with **`0/10` leaked text tokens**.
-- **Text → Poem + Piano:** `14/14 (100%)` native `<|reply_text|> → <|reply_music|>` transitions, **`6/6 (100%)` raw zero-mask** clean completions.
-- **Native Vitality Separation (Zero JS Overrides):** `warm` avg `110.2 BPM` / `66.7` vel / `48.8` notes → `quiet` `83.0 BPM` / `54.1` vel / `28.1` notes → `fading` `60.0 BPM` / `42.0` vel / `20.4` notes (omitted state behaves as `warm`).
-- **Held-Out Cross-Modal Alignment (Layer 4):** `R@1 = 7.3%` (`4.7×` random chance), `R@5 = 30.8%` (`4×` chance), cosine gap `+0.311` on unseen validation pairs; zero-shot unseen piano melodies project cleanly onto the same sunlit/nocturnal axis as English sentences.
+- **Cross-Runtime Parity:** Max absolute logit difference across JS (`web/poeti2.js`), C (`src/poeti2_infer.c`), and PyTorch (`src/model.py`): **`< 3.5e-5`** across the full 512-token context.
+- **Music → Pure Classical Piano:** `20/20 (100%)` BPM lock, `20/20 (100%)` `<REM_k>` proportional length lock, **`16/20 (80%)` exact key+mode lock** (`17/20` same/relative), **`10/10 (100%)` raw zero-mask** clean endings with **`0/10` leaked text tokens**.
+- **Text → Poem + Piano:** `14/14 (100%)` native `<|reply_text|> → <|reply_music|>` transitions, **`6/6 (100%)` raw zero-mask** clean completions, `0/12` unprompted name/maker leaks, and **`18/18 (100%)` slow-tempo lock (`60.7 BPM` avg)** on sad/hard-day/anxious prompts vs. **`18/18 (100%)` bright-tempo lock (`114.0 BPM` avg)** on joyful/morning prompts.
+- **Native Vitality Separation (Zero JS Overrides):** `warm` avg `109.0 BPM` / `67.2` vel / `42.7` notes → `quiet` `83.0 BPM` / `60.3` vel / `31.2` notes → `fading` `60.0 BPM` / `42.0` vel / `20.4` notes (`67%` minor; omitted state behaves as `warm`).
+- **Held-Out Cross-Modal Alignment (Layer 4):** Training-only `W_proj` head `R@1 = 9.3%`, **`R@5 = 36.1%`**, cosine gap **`+0.387`** on unseen validation pairs (raw Layer 4 after discarding `W_proj`: **`R@5 = 32.9%`**).
 
 ### Known Limitations
 - **English-only text:** The 1,024-token BPE vocabulary was trained strictly on English. Non-Latin scripts (CJK, Cyrillic, Arabic, Devanagari) split into unseen UTF-8 bytes and degrade output quality.
-- **Mood matching is strongest in tempo, dynamics, and density** (`61.5 BPM` sad/midnight vs. `114.0 BPM` bright/playful); major vs. minor key alignment is softer (`38%–56%`) because real classical phrases naturally modulate between relative keys.
+- **Mood matching is strongest in tempo, dynamics, and density** (`60.7 BPM` sad/hard-day vs. `114.0 BPM` bright/playful); major vs. minor key alignment is softer (`~50%–78%`) because real classical phrases naturally modulate between relative keys.
 - **Poetic length:** Prompts normally yield 4-line stanzas and 4-bar miniatures, though unusual punctuation or very short/nonsense inputs can occasionally produce 2–5 lines.
 - **Not a general assistant:** She does not compute math, answer trivia, or write code; she responds poetically to factual prompts.
 

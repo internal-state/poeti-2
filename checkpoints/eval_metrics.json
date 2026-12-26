@@ -1,15 +1,19 @@
 {
-  "val_joint": 1.4216,
-  "val_music": 0.7274,
-  "val_text": 2.4327,
-  "val_text_music": 1.117,
+  "val_joint": 1.5926,
+  "val_music": 0.7379,
+  "val_text": 2.465,
+  "val_text_music": 1.1256,
   "bpm_acc": 1.0,
   "rem_acc": 1.0,
   "trans_acc": 1.0,
-  "xmodal_top1_64": 0.0732,
-  "xmodal_top5_64": 0.3076,
-  "xmodal_cos_gap": 0.3111,
+  "xmodal_proj_top1_64": 0.0927,
+  "xmodal_proj_top5_64": 0.3614,
+  "xmodal_proj_cos_gap": 0.3868,
+  "xmodal_raw_top1_64": 0.0847,
+  "xmodal_raw_top5_64": 0.3286,
+  "xmodal_raw_cos_gap": 0.1313,
   "params": 5134304,
   "f16_bytes": 10268648,
-  "train_sec": 602.5
+  "clip_proj_dim_train_only": 128,
+  "train_sec": 628.3
 }

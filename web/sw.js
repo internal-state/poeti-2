@@ -1,18 +1,18 @@
 const CACHE_PREFIX = "poeti-2-";
-const CACHE_NAME = "poeti-2-v201";
+const CACHE_NAME = "poeti-2-v210";
 const IMMUTABLE_ASSETS = [
   "./index.html",
-  "./app.js?v=201",
-  "./filecheck.js?v=201",
-  "./poeti2.js?v=201",
-  "./worker.js?v=201",
-  "./synth.js?v=201",
+  "./app.js?v=210",
+  "./filecheck.js?v=210",
+  "./poeti2.js?v=210",
+  "./worker.js?v=210",
+  "./synth.js?v=210",
   "./manifest.json",
   "./icon.svg",
   "./icon-192.png",
   "./icon-512.png",
-  "./poeti_2_vocab.json?v=201",
-  "./poeti_2_f16.bin?v=201",
+  "./poeti_2_vocab.json?v=210",
+  "./poeti_2_f16.bin?v=210",
 ];
 
 self.addEventListener("install", (event) => {
