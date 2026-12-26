@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 import vocab as pv  # noqa: E402
 
-CKPT_DIR = ROOT / "checkpoints"
+CKPT_DIR = (ROOT / "checkpoints") if (ROOT / "checkpoints" / "poeti_2_f16.bin").exists() else ROOT
 SRC_C = ROOT / "src" / "poeti2_infer.c"
 
 
