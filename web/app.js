@@ -3,12 +3,12 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=220";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=220";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=230";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=230";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=220";
-const VOCAB_URL = "./poeti_2_vocab.json?v=220";
-const WORKER_URL = "./worker.js?v=220";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=230";
+const VOCAB_URL = "./poeti_2_vocab.json?v=230";
+const WORKER_URL = "./worker.js?v=230";
 const STORAGE_KEY_STATE = "poeti2_vitality_v2";
 const STORAGE_KEY_KEEPSAKES = "poeti2_keepsakes_v2";
 const MAX_KEEPSAKES = 40;
@@ -514,7 +514,7 @@ function playMoment(moment) {
     whisperBox.classList.remove("hidden");
     loadBarWrap.classList.add("hidden");
     retryLoadBtn.classList.add("hidden");
-    whisperMain.textContent = moment.type === "silence" ? "A quiet miniature…" : "Listening and answering…";
+    whisperMain.textContent = moment.type === "silence" ? "A quiet miniature…" : (moment.type === "poem" ? "Answering in music…" : "Listening and answering…");
     whisperSub.textContent = `${clampNum(moment.music.bpm, 84, 40, 200)} BPM · ${moment.music.meter === "3/4" ? "3/4" : "4/4"}`;
   }
 
