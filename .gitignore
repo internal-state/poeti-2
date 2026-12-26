@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+src/libpoeti2_*.so
+src/libpoeti2_*.dylib
+.DS_Store

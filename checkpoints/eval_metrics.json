@@ -1,0 +1,15 @@
+{
+  "val_joint": 1.4216,
+  "val_music": 0.7274,
+  "val_text": 2.4327,
+  "val_text_music": 1.117,
+  "bpm_acc": 1.0,
+  "rem_acc": 1.0,
+  "trans_acc": 1.0,
+  "xmodal_top1_64": 0.0732,
+  "xmodal_top5_64": 0.3076,
+  "xmodal_cos_gap": 0.3111,
+  "params": 5134304,
+  "f16_bytes": 10268648,
+  "train_sec": 602.5
+}

@@ -1,0 +1,28 @@
+{
+  "model_name": "poeti-2",
+  "version": "2.0.0",
+  "vocab_size": 1144,
+  "n_layer": 8,
+  "n_head": 8,
+  "d_model": 224,
+  "d_ff": 608,
+  "max_seq_len": 512,
+  "dropout": 0.0,
+  "rope_theta": 10000.0,
+  "bos_token_id": 0,
+  "eos_token_id": 1,
+  "pad_token_id": 2,
+  "reply_text_token_id": 3,
+  "user_text_token_id": 4,
+  "user_music_token_id": 1024,
+  "reply_music_token_id": 1025,
+  "state_warm_token_id": 1026,
+  "state_quiet_token_id": 1027,
+  "state_fading_token_id": 1028,
+  "model_type": "poeti2",
+  "architectures": [
+    "Poeti2LM"
+  ],
+  "torch_dtype": "float16",
+  "binary_format": "COMP v1 q16"
+}
