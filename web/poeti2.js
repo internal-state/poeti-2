@@ -529,41 +529,65 @@ export function buildMidiFile(piece) {
 }
 
 export class Poeti2Model {
-  static async load(weightsUrl, vocabUrl, { onProgress = null } = {}) {
-    const vPromise = fetch(vocabUrl).then((r) => {
-      if (!r.ok) throw new Error(`Could not load vocab (${r.status})`);
-      return r.json();
-    });
-    const wRes = await fetch(weightsUrl);
-    if (!wRes.ok) throw new Error(`Could not load weights (${wRes.status})`);
-
-    let buf;
-    if (onProgress && wRes.body && wRes.headers.get("content-length")) {
-      const total = parseInt(wRes.headers.get("content-length"), 10);
-      const reader = wRes.body.getReader();
-      const chunks = [];
-      let received = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        received += value.length;
-        onProgress(Math.min(1, received / Math.max(1, total)));
-      }
-      const merged = new Uint8Array(received);
-      let off = 0;
-      for (const ch of chunks) {
-        merged.set(ch, off);
-        off += ch.length;
-      }
-      buf = merged.buffer;
-    } else {
-      buf = await wRes.arrayBuffer();
-      if (onProgress) onProgress(1);
+  static async load(weightsUrl, vocabUrl, { onProgress = null, timeoutMs = 120_000, stallMs = 30_000 } = {}) {
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let hardTimer = null;
+    let stallTimer = null;
+    const clearAll = () => {
+      if (hardTimer) clearTimeout(hardTimer);
+      if (stallTimer) clearTimeout(stallTimer);
+    };
+    const armStall = () => {
+      if (!ctrl) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => ctrl.abort(), stallMs);
+    };
+    if (ctrl) {
+      hardTimer = setTimeout(() => ctrl.abort(), timeoutMs);
+      armStall();
     }
+    const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
 
-    const vocabJson = await vPromise;
-    return new Poeti2Model(buf, vocabJson);
+    try {
+      const vPromise = fetch(vocabUrl, fetchOpts).then((r) => {
+        if (!r.ok) throw new Error(`Could not load vocab (${r.status})`);
+        return r.json();
+      });
+      const wRes = await fetch(weightsUrl, fetchOpts);
+      if (!wRes.ok) throw new Error(`Could not load weights (${wRes.status})`);
+      armStall();
+
+      let buf;
+      if (onProgress && wRes.body && wRes.headers.get("content-length")) {
+        const total = parseInt(wRes.headers.get("content-length"), 10);
+        const reader = wRes.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          armStall();
+          chunks.push(value);
+          received += value.length;
+          onProgress(Math.min(1, received / Math.max(1, total)));
+        }
+        const merged = new Uint8Array(received);
+        let off = 0;
+        for (const ch of chunks) {
+          merged.set(ch, off);
+          off += ch.length;
+        }
+        buf = merged.buffer;
+      } else {
+        buf = await wRes.arrayBuffer();
+        if (onProgress) onProgress(1);
+      }
+
+      const vocabJson = await vPromise;
+      return new Poeti2Model(buf, vocabJson);
+    } finally {
+      clearAll();
+    }
   }
 
   constructor(bufferInput, vocabJson) {
@@ -667,9 +691,10 @@ export class Poeti2Model {
     this.cachedTokens = [];
   }
 
-  _prefill(tokens) {
+  _prefill(tokens, onStep = null) {
     this.cachedTokens = [];
     for (let i = 0; i < tokens.length && i < this.maxSeqLen; i++) {
+      if (onStep && (i % 8) === 0) onStep();
       this.forward(tokens[i], i);
       this.cachedTokens.push(tokens[i]);
     }
@@ -1018,7 +1043,7 @@ export class Poeti2Model {
     }
 
     this.resetCache();
-    this._prefill(prompt);
+    this._prefill(prompt, onStep);
     if (onStep) onStep();
     const music = this._generateMusicFromCache({ temperature, minP, topK, maxNewTokens, rawMode, onStep });
     music.userTokens = userToks;
@@ -1056,7 +1081,10 @@ export class Poeti2Model {
     prompt.push(v.userTextId, ...userIds, v.replyTextId);
 
     this.resetCache();
-    this._prefill(prompt);
+    const onPhase = typeof o.onPhase === "function" ? o.onPhase : null;
+    const onStep = typeof o.onStep === "function" ? o.onStep : null;
+    if (onPhase) onPhase("verse");
+    this._prefill(prompt, onStep);
 
     const poemTokens = [];
     const allowedText = rawMode ? null : new Uint8Array(this.vocabSize);
@@ -1064,11 +1092,6 @@ export class Poeti2Model {
       for (let i = 5; i < v.textVocabSize; i++) allowedText[i] = 1;
       allowedText[v.replyMusicId] = 1;
     }
-
-    const onPhase = typeof o.onPhase === "function" ? o.onPhase : null;
-    const onStep = typeof o.onStep === "function" ? o.onStep : null;
-    if (onPhase) onPhase("verse");
-    if (onStep) onStep();
 
     let transitioned = false;
     for (let step = 0; step < maxPoemTokens && this.cachedTokens.length < this.maxSeqLen - 20; step++) {

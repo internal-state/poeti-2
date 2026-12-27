@@ -343,7 +343,6 @@ export class Poeti2Synth {
 
   playNote(midi, velocity = 72, durSec = 0.8, when = null, voice = "rh", vitalityOverride = null) {
     const ctx = this.ensureContext();
-    if (ctx.state !== "running") return;
     const t0 = when === null ? ctx.currentTime + 0.004 : Math.max(ctx.currentTime + 0.004, safeNum(when, ctx.currentTime + 0.004, 0, 1e6));
     const vit = vitalityOverride === null ? this.vitality : safeNum(vitalityOverride, this.vitality, 0, 1);
     this._scheduleNoteOnGraph(ctx, this.input, this.hammerBuf, midi, velocity, durSec, t0, voice, vit, true, IS_MOBILE);
@@ -463,9 +462,11 @@ export class Poeti2Synth {
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         if (!it.audioScheduled && now + LOOKAHEAD_MS >= it.startMs) {
-          it.audioScheduled = true;
           // Skip overdue notes after a timer stall so 40 notes never fire simultaneously in one frame!
-          if (audioRunning && (now - it.startMs) <= 200) {
+          if ((now - it.startMs) > 200) {
+            it.audioScheduled = true;
+          } else if (audioRunning) {
+            it.audioScheduled = true;
             try {
               const remSec = Math.max(0.008, (it.startMs - now) / 1000);
               this.playNote(it.nd.pitch, it.vel, it.dur, this.ctx.currentTime + remSec, it.nd.voice, vitalityOverride);

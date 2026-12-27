@@ -3,12 +3,12 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=250";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=250";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=251";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=251";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=250";
-const VOCAB_URL = "./poeti_2_vocab.json?v=250";
-const WORKER_URL = "./worker.js?v=250";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=251";
+const VOCAB_URL = "./poeti_2_vocab.json?v=251";
+const WORKER_URL = "./worker.js?v=251";
 const IS_EMBEDDED = (() => {
   try { return window.self !== window.top; } catch (_) { return true; }
 })();
@@ -96,9 +96,9 @@ function clampNum(val, fallback, min, max) {
 // ------------------------------------------------------------------
 // Model Backend (ES Module Web Worker with heartbeat watchdog & chunked async fallback)
 // ------------------------------------------------------------------
-const WORKER_LOAD_TIMEOUT_MS = 45_000;
-const WORKER_IDLE_TIMEOUT_MS = 10_000; // resets on every 12-token heartbeat; detects dead iOS Worker fast!
-const WORKER_HARD_TIMEOUT_MS = 90_000;
+const WORKER_LOAD_TIMEOUT_MS = 120_000;
+const WORKER_IDLE_TIMEOUT_MS = 60_000; // resets on every heartbeat (prefill every 8 toks, gen every 12 toks)
+const WORKER_HARD_TIMEOUT_MS = 300_000;
 
 async function spawnWorkerBackend(onProgress) {
   const worker = new Worker(WORKER_URL, { type: "module" });
@@ -357,18 +357,29 @@ const dustMotes = Array.from({ length: 24 }, () => ({
 
 let canvasW = 1;
 let canvasH = 1;
+let lastCanvasCssW = 0;
+let lastCanvasCssH = 0;
 let rafId = null;
+let frameSkip = 0;
 
 function resizeCanvas() {
   const rect = canvas.getBoundingClientRect();
-  canvasW = Math.max(1, rect.width);
-  canvasH = Math.max(1, rect.height);
+  const rw = Math.max(1, Math.round(rect.width));
+  const rh = Math.max(1, Math.round(rect.height));
+  if (rw === lastCanvasCssW && rh === lastCanvasCssH) return;
+  lastCanvasCssW = rw;
+  lastCanvasCssH = rh;
+  canvasW = rw;
+  canvasH = rh;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   canvas.width = Math.max(1, Math.round(canvasW * dpr));
   canvas.height = Math.max(1, Math.round(canvasH * dpr));
   ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 window.addEventListener("resize", resizeCanvas);
+if (typeof ResizeObserver !== "undefined" && canvas.parentElement) {
+  new ResizeObserver(resizeCanvas).observe(canvas.parentElement);
+}
 resizeCanvas();
 
 function spawnNoteRibbon(midi, isModel) {
@@ -387,6 +398,11 @@ function spawnNoteRibbon(midi, isModel) {
 function renderCanvas(ts) {
   rafId = null;
   if (document.hidden || prefersReducedMotion) return;
+  // Throttle canvas to half frame-rate while busy (keeps gentle visual proof-of-life without CPU contention!)
+  if (isBusy && ((frameSkip++ & 1) === 1)) {
+    rafId = requestAnimationFrame(renderCanvas);
+    return;
+  }
   const W = canvasW, H = canvasH;
   ctx2d.clearRect(0, 0, W, H);
 
@@ -430,7 +446,7 @@ function pauseCanvasLoop() {
 }
 
 function startCanvasLoop() {
-  if (!prefersReducedMotion && !document.hidden && !isBusy && rafId === null) {
+  if (!prefersReducedMotion && !document.hidden && rafId === null) {
     rafId = requestAnimationFrame(renderCanvas);
   }
 }
@@ -547,17 +563,26 @@ function bindKeyControls(btn, midi) {
     triggerUserKey(midi, btn);
   });
 
-  btn.addEventListener("pointerup", (e) => {
-    if (e.pointerType === "touch" && touchTracking) {
-      touchTracking = false;
-      const dist = Math.hypot(e.clientX - touchStartX, e.clientY - touchStartY);
-      if (dist < 12) {
-        // Trigger on pointerup (touchend) so iOS Safari unlocks AudioContext AND scrolls are ignored!
-        lastTriggerAt = performance.now();
-        synth.unlockFromGesture();
-        triggerUserKey(midi, btn);
+  const finishTouchTap = (e) => {
+    if (!touchTracking) return;
+    touchTracking = false;
+    const dist = Math.hypot((e.clientX || touchStartX) - touchStartX, (e.clientY || touchStartY) - touchStartY);
+    if (dist < 12) {
+      const heldMs = downAt > 0 ? Math.max(140, Math.min(1800, performance.now() - downAt)) : 360;
+      lastTriggerAt = performance.now();
+      synth.unlockFromGesture();
+      triggerUserKey(midi, btn);
+      if (recordedNotes.length > 0 && recordedNotes[recordedNotes.length - 1].pitch === midi) {
+        recordedNotes[recordedNotes.length - 1].durMs = heldMs;
       }
-      downAt = 0;
+    }
+    btn.classList.remove("user-active");
+    downAt = 0;
+  };
+
+  btn.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "touch") {
+      finishTouchTap(e);
       return;
     }
     btn.classList.remove("user-active");
@@ -570,13 +595,18 @@ function bindKeyControls(btn, midi) {
     }
   });
 
-  const cancelTouch = () => {
+  btn.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") {
+      finishTouchTap(e);
+      return;
+    }
     touchTracking = false;
     btn.classList.remove("user-active");
     downAt = 0;
-  };
-  btn.addEventListener("pointerleave", cancelTouch);
-  btn.addEventListener("pointercancel", cancelTouch);
+  });
+  btn.addEventListener("pointerleave", () => {
+    btn.classList.remove("user-active");
+  });
 }
 
 function triggerUserKey(midi, btnEl = null) {
@@ -669,6 +699,8 @@ function playMoment(moment) {
   const lines = poemStr ? poemStr.split("\n").map((l) => l.trim()).filter(Boolean) : [];
 
   if (lines.length > 0) {
+    whisperMain.textContent = "";
+    whisperSub.textContent = "";
     if (promptStr) {
       promptEcho.textContent = `“${promptStr}”`;
       promptEcho.classList.remove("hidden");
@@ -752,11 +784,9 @@ function setBusy(flag) {
   sendBtn.classList.toggle("is-busy", Boolean(flag));
   sendBtn.setAttribute("aria-disabled", flag ? "true" : "false");
   if (flag) {
-    pauseCanvasLoop();
     stopBtn.disabled = false;
-  } else {
-    startCanvasLoop();
   }
+  startCanvasLoop();
 }
 
 async function handlePianoAnswer() {
@@ -795,7 +825,11 @@ async function handlePianoAnswer() {
 }
 
 async function handleSilenceMiniature() {
-  if (!backend || isBusy) return;
+  if (!backend) return;
+  if (isBusy) {
+    showToast("Still composing…");
+    return;
+  }
   synth.stopAll();
   synth.unlockFromGesture();
   clearTimeout(autoAnswerTimer);
@@ -833,7 +867,11 @@ async function handleTextSend(e) {
   if (e && typeof e.preventDefault === "function") e.preventDefault();
   const now = performance.now();
   if (now - lastSendTriggerAt < 350) return;
-  if (!backend || isBusy) return;
+  if (!backend) return;
+  if (isBusy) {
+    showToast("Still composing…");
+    return;
+  }
   const text = notebookInput.value.trim();
   if (!text) return;
   lastSendTriggerAt = now;
@@ -1354,7 +1392,7 @@ function manageServiceWorker() {
     }
     return;
   }
-  navigator.serviceWorker.register("./sw.js?v=250", { updateViaCache: "none" }).catch(() => {
+  navigator.serviceWorker.register("./sw.js?v=251", { updateViaCache: "none" }).catch(() => {
     if (offlineBadge) offlineBadge.textContent = "100% local · offline cache unavailable";
   });
 }
