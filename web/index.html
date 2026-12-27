@@ -307,7 +307,13 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       font-size: 0.78rem;
       color: var(--muted);
-      min-height: 28px;
+      min-height: 38px;
+      transition: opacity 0.2s ease;
+    }
+    .stage-actions.invisible {
+      visibility: hidden;
+      opacity: 0;
+      pointer-events: none;
     }
 
     .stage-btn {
@@ -560,12 +566,12 @@
         padding: 12px 14px 28px;
       }
       .stage {
-        min-height: 176px;
+        min-height: 210px;
         margin-bottom: 12px;
       }
       .stage-content {
-        min-height: 132px;
-        padding: 16px 14px;
+        min-height: 168px;
+        padding: 14px 14px;
       }
       .keyboard {
         height: 118px;
@@ -732,7 +738,7 @@
       <div class="top-links">
         <button class="link-btn" id="openKeepsakesBtn" type="button">keepsakes (<span id="keepsakeCount">0</span>)</button>
         <button class="link-btn" id="openAboutBtn" type="button">about</button>
-        <span class="ver-pill">v2.5.1</span>
+        <span class="ver-pill">v2.5.2</span>
       </div>
     </header>
 
@@ -756,7 +762,7 @@
         <div class="prompt-echo hidden" id="promptEcho"></div>
         <div class="poem-box hidden" id="poemBox"></div>
       </div>
-      <div class="stage-actions hidden" id="stageActions">
+      <div class="stage-actions invisible" id="stageActions">
         <button class="stage-btn" id="replayBtn" type="button">replay</button>
         <button class="stage-btn" id="keepBtn" type="button">keep</button>
         <button class="stage-btn" id="midiBtn" type="button">midi</button>
@@ -871,8 +877,8 @@
           Download the raw FP16 weights &amp; unified vocabulary to run locally anywhere:
         </p>
         <div class="pill-row">
-          <a class="pill" href="./poeti_2_f16.bin?v=251" download="poeti_2_f16.bin" style="text-decoration:none;">poeti_2_f16.bin (10.3 MB)</a>
-          <a class="pill" href="./poeti_2_vocab.json?v=251" download="poeti_2_vocab.json" style="text-decoration:none;">poeti_2_vocab.json</a>
+          <a class="pill" href="./poeti_2_f16.bin?v=252" download="poeti_2_f16.bin" style="text-decoration:none;">poeti_2_f16.bin (10.3 MB)</a>
+          <a class="pill" href="./poeti_2_vocab.json?v=252" download="poeti_2_vocab.json" style="text-decoration:none;">poeti_2_vocab.json</a>
         </div>
       </div>
     </aside>
@@ -881,7 +887,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <noscript><p style="text-align:center;font-family:sans-serif;padding:16px;">Poeti 2 runs locally in your browser and requires JavaScript.</p></noscript>
-  <script src="./filecheck.js?v=251"></script>
-  <script type="module" src="./app.js?v=251"></script>
+  <script src="./filecheck.js?v=252"></script>
+  <script type="module" src="./app.js?v=252"></script>
 </body>
 </html>

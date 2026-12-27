@@ -3,7 +3,7 @@
  * so canvas animations, breathing lamp, and keyboard stay 60fps smooth during composition.
  */
 
-import { Poeti2Model } from "./poeti2.js?v=251";
+import { Poeti2Model } from "./poeti2.js?v=252";
 
 let model = null;
 

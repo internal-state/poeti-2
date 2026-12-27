@@ -3,12 +3,12 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=251";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=251";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=252";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=252";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=251";
-const VOCAB_URL = "./poeti_2_vocab.json?v=251";
-const WORKER_URL = "./worker.js?v=251";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=252";
+const VOCAB_URL = "./poeti_2_vocab.json?v=252";
+const WORKER_URL = "./worker.js?v=252";
 const IS_EMBEDDED = (() => {
   try { return window.self !== window.top; } catch (_) { return true; }
 })();
@@ -324,7 +324,7 @@ function refreshVitality() {
 function showIdleWhisper() {
   promptEcho.classList.add("hidden");
   poemBox.classList.add("hidden");
-  stageActions.classList.add("hidden");
+  stageActions.classList.add("invisible");
   whisperBox.classList.remove("hidden");
   loadBarWrap.classList.add("hidden");
   retryLoadBtn.classList.add("hidden");
@@ -690,7 +690,7 @@ function playMoment(moment) {
   updateMoonlightKeys(detectHarmonyPitchClasses(moment.music));
 
   whisperBox.classList.add("hidden");
-  stageActions.classList.remove("hidden");
+  stageActions.classList.remove("invisible");
   keepBtn.classList.remove("saved");
   keepBtn.textContent = "keep";
 
@@ -783,9 +783,6 @@ function setBusy(flag) {
   sendBtn.disabled = !backend;
   sendBtn.classList.toggle("is-busy", Boolean(flag));
   sendBtn.setAttribute("aria-disabled", flag ? "true" : "false");
-  if (flag) {
-    stopBtn.disabled = false;
-  }
   startCanvasLoop();
 }
 
@@ -890,7 +887,7 @@ async function handleTextSend(e) {
   retryLoadBtn.classList.add("hidden");
   promptEcho.classList.add("hidden");
   poemBox.classList.add("hidden");
-  stageActions.classList.add("hidden");
+  stageActions.classList.add("invisible");
   whisperMain.textContent = "Listening…";
   whisperSub.textContent = "Writing a verse";
 
@@ -1294,10 +1291,6 @@ resetDataBtn.onclick = () => {
 answerBtn.onclick = handlePianoAnswer;
 listenBtn.onclick = handleSilenceMiniature;
 stopBtn.onclick = () => {
-  if (isBusy && backend) {
-    backend.cancelActive();
-    setBusy(false);
-  }
   synth.stopAll();
   synth.setVitality(currentVitalityVal);
   lampEl.classList.remove("singing");
@@ -1311,10 +1304,16 @@ stopBtn.onclick = () => {
   stopBtn.disabled = true;
 };
 notebookForm.onsubmit = handleTextSend;
-// Critical mobile HF-iframe fix: tapping #sendBtn while #notebookInput is focused causes inp:blur
-// to swallow the synthetic click/submit event inside cross-origin iframes!
-// Preventing default on pointerdown keeps focus intact and submits reliably on the very first tap.
+// Critical mobile HF-iframe fix:
+// 1. preventDefault() on touch pointerdown keeps input focus intact so inp:blur never swallows the tap.
+// 2. Submitting on pointerup (AFTER finger lifts) guarantees DOM changes never shift another button
+//    underneath the user's finger before pointerup/click fires!
 sendBtn.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "touch") {
+    e.preventDefault();
+  }
+});
+sendBtn.addEventListener("pointerup", (e) => {
   if (e.pointerType === "touch") {
     e.preventDefault();
     handleTextSend(e);
@@ -1392,7 +1391,7 @@ function manageServiceWorker() {
     }
     return;
   }
-  navigator.serviceWorker.register("./sw.js?v=251", { updateViaCache: "none" }).catch(() => {
+  navigator.serviceWorker.register("./sw.js?v=252", { updateViaCache: "none" }).catch(() => {
     if (offlineBadge) offlineBadge.textContent = "100% local · offline cache unavailable";
   });
 }
