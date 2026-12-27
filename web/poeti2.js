@@ -654,6 +654,7 @@ export class Poeti2Model {
     this.hb = new Float32Array(F);
     this.hb2 = new Float32Array(F);
     this.logits = new Float32Array(V);
+    this.workLogits = new Float32Array(V);
     this.cachedTokens = [];
   }
 
@@ -892,7 +893,8 @@ export class Poeti2Model {
           else allowed[v.eosId] = 1;
         }
 
-        const workLogits = new Float32Array(this.logits);
+        const workLogits = this.workLogits;
+        workLogits.set(this.logits);
         if (recentTopPitches.length >= 2) {
           const pLast = recentTopPitches[recentTopPitches.length - 1];
           let run = 0;
@@ -1026,9 +1028,13 @@ export class Poeti2Model {
       allowedText[v.replyMusicId] = 1;
     }
 
+    const onPhase = typeof o.onPhase === "function" ? o.onPhase : null;
+    if (onPhase) onPhase("verse");
+
     let transitioned = false;
     for (let step = 0; step < maxPoemTokens && this.cachedTokens.length < this.maxSeqLen - 20; step++) {
-      const workLogits = new Float32Array(this.logits);
+      const workLogits = this.workLogits;
+      workLogits.set(this.logits);
 
       if (!rawMode) {
         if (poemTokens.length > 0 && v.decodeText(poemTokens.slice(-2)).trim().toLowerCase().endsWith("co")) {
@@ -1078,6 +1084,7 @@ export class Poeti2Model {
     }
 
     const poem = v.decodeText(poemTokens).trim();
+    if (onPhase) onPhase("music");
     const music = (transitioned || !rawMode)
       ? this._generateMusicFromCache({
           temperature: musicTemp,
@@ -1101,5 +1108,259 @@ export class Poeti2Model {
 
   composeMiniature(options = {}) {
     return this.respondToMusic([], options);
+  }
+
+  async _generateMusicFromCacheAsync(opts = {}) {
+    const o = (opts && typeof opts === "object") ? opts : {};
+    const yieldEvery = Math.max(4, Math.floor(clampFinite(o.yieldEvery, 12, 4, 64)));
+    const temperature = clampFinite(o.temperature, 0.78, 0.05, 2.5);
+    const minP = clampFinite(o.minP, 0.04, 0, 0.95);
+    const topK = Math.floor(clampFinite(o.topK, 32, 0, this.vocabSize));
+    const maxNewTokens = Math.floor(clampFinite(o.maxNewTokens, 300, 1, this.maxSeqLen));
+    const rawMode = Boolean(o.rawMode);
+
+    const v = this.vocab;
+    const replyTokens = [];
+    const allowed = rawMode ? null : new Uint8Array(this.vocabSize);
+    let state = "EXPECT_METER";
+    let spb = 16;
+    let remCur = 0;
+    let curPos = -1;
+    let notesAtPos = 0;
+    let lastPitchAtPos = -1;
+    const recentTopPitches = [];
+    let currentPosMaxPitch = -1;
+    const pastBarPitchSeqs = [];
+    let currentBarPitches = [];
+
+    for (let step = 0; step < maxNewTokens && this.cachedTokens.length < this.maxSeqLen; step++) {
+      if (step > 0 && (step % yieldEvery) === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      let nextId;
+      if (rawMode) {
+        nextId = this._sampleFromLogits(this.logits, null, temperature, topK, minP, v.eosId);
+      } else {
+        allowed.fill(0);
+        if (state === "EXPECT_METER") {
+          allowed[v.meter34Id] = 1;
+          allowed[v.meter44Id] = 1;
+        } else if (state === "EXPECT_BPM") {
+          for (let i = 0; i < v.bpmValues.length; i++) allowed[v.bpmStart + i] = 1;
+        } else if (state === "EXPECT_FIRST_BAR") {
+          for (let i = 0; i < v.remMax; i++) allowed[v.remStart + i] = 1;
+        } else if (state === "AFTER_BAR") {
+          for (let i = 0; i < spb; i++) allowed[v.posStart + i] = 1;
+        } else if (state === "AFTER_POS") {
+          for (let i = 0; i < v.velValues.length; i++) allowed[v.velStart + i] = 1;
+          for (let i = 0; i < v.pitchCount; i++) allowed[v.pitchStart + i] = 1;
+        } else if (state === "AFTER_VEL") {
+          const lo = lastPitchAtPos < 0 ? v.pitchStart : lastPitchAtPos + 1;
+          if (lo < v.pitchStart + v.pitchCount) {
+            for (let i = lo; i < v.pitchStart + v.pitchCount; i++) allowed[i] = 1;
+          } else {
+            allowed[remCur > 1 ? v.remToId(remCur - 1) : v.eosId] = 1;
+          }
+        } else if (state === "AFTER_NOTE") {
+          for (let i = 0; i < v.durValues.length; i++) allowed[v.durStart + i] = 1;
+        } else if (state === "AFTER_DUR") {
+          if (notesAtPos < 6 && lastPitchAtPos + 1 < v.pitchStart + v.pitchCount) {
+            for (let i = lastPitchAtPos + 1; i < v.pitchStart + v.pitchCount; i++) allowed[i] = 1;
+            for (let i = 0; i < v.velValues.length; i++) allowed[v.velStart + i] = 1;
+          }
+          for (let i = curPos + 1; i < spb; i++) allowed[v.posStart + i] = 1;
+          if (remCur > 1) allowed[v.remToId(remCur - 1)] = 1;
+          else allowed[v.eosId] = 1;
+        }
+        const workLogits = this.workLogits;
+        workLogits.set(this.logits);
+        if (recentTopPitches.length >= 2) {
+          const pLast = recentTopPitches[recentTopPitches.length - 1];
+          let run = 0;
+          for (let k = recentTopPitches.length - 1; k >= 0 && recentTopPitches[k] === pLast; k--) run++;
+          if (run >= 4) workLogits[pLast] -= 5.2;
+          else if (run === 3) workLogits[pLast] -= 2.8;
+          else if (run === 2) workLogits[pLast] -= 1.0;
+        }
+        if (pastBarPitchSeqs.length >= 2 && (state === "AFTER_POS" || state === "AFTER_VEL" || state === "AFTER_DUR")) {
+          const prev1 = pastBarPitchSeqs[pastBarPitchSeqs.length - 1];
+          const prev2 = pastBarPitchSeqs[pastBarPitchSeqs.length - 2];
+          const idx = currentBarPitches.length;
+          const prevBarsIdentical = prev1.length === prev2.length && prev1.every((p, i) => p === prev2[i]);
+          if (prevBarsIdentical && idx < prev1.length && currentBarPitches.every((p, i) => p === prev1[i])) {
+            workLogits[prev1[idx]] -= 3.6;
+          }
+        }
+        nextId = this._sampleFromLogits(workLogits, allowed, temperature, topK, minP, remCur === 1 ? v.eosId : -1);
+      }
+
+      replyTokens.push(nextId);
+      if (nextId === v.eosId) break;
+      this._advance(nextId);
+
+      if (!rawMode) {
+        if (state === "EXPECT_METER") {
+          spb = nextId === v.meter34Id ? 12 : 16;
+          state = "EXPECT_BPM";
+        } else if (state === "EXPECT_BPM") {
+          state = "EXPECT_FIRST_BAR";
+        } else if (v.isBarOrRem(nextId)) {
+          if (currentPosMaxPitch >= 0) recentTopPitches.push(currentPosMaxPitch);
+          if (currentBarPitches.length > 0) pastBarPitchSeqs.push(currentBarPitches);
+          currentBarPitches = [];
+          currentPosMaxPitch = -1;
+          const r = v.idToRem(nextId);
+          if (r !== null) remCur = r;
+          curPos = -1;
+          notesAtPos = 0;
+          lastPitchAtPos = -1;
+          state = "AFTER_BAR";
+        } else if (nextId >= v.posStart && nextId < v.posStart + v.posCount) {
+          if (currentPosMaxPitch >= 0) recentTopPitches.push(currentPosMaxPitch);
+          currentPosMaxPitch = -1;
+          curPos = nextId - v.posStart;
+          notesAtPos = 0;
+          lastPitchAtPos = -1;
+          state = "AFTER_POS";
+        } else if (nextId >= v.velStart && nextId < v.velStart + v.velValues.length) {
+          state = "AFTER_VEL";
+        } else if (nextId >= v.pitchStart && nextId < v.pitchStart + v.pitchCount) {
+          notesAtPos += 1;
+          lastPitchAtPos = nextId;
+          currentBarPitches.push(nextId);
+          if (nextId > currentPosMaxPitch) currentPosMaxPitch = nextId;
+          state = "AFTER_NOTE";
+        } else if (nextId >= v.durStart && nextId < v.durStart + v.durValues.length) {
+          state = "AFTER_DUR";
+        }
+      }
+    }
+
+    const piece = v.decodeMusicReply(replyTokens);
+    piece.tokens = replyTokens;
+    return piece;
+  }
+
+  async respondToMusicAsync(recordedNotes = [], options = {}) {
+    const o = (options && typeof options === "object") ? options : {};
+    const state = o.state === undefined ? "warm" : o.state;
+    const temperature = clampFinite(o.temperature, 0.78, 0.05, 2.5);
+    const minP = clampFinite(o.minP, 0.04, 0, 0.95);
+    const topK = Math.floor(clampFinite(o.topK, 32, 0, this.vocabSize));
+    const maxNewTokens = Math.floor(clampFinite(o.maxNewTokens, 300, 1, this.maxSeqLen));
+    const rawMode = Boolean(o.rawMode);
+
+    const v = this.vocab;
+    const userToks = v.encodeUserNotes(recordedNotes);
+    const stateId = v.stateToId(state);
+    const prompt = [v.bosId];
+    if (stateId !== null) prompt.push(stateId);
+    if (userToks.length > 0) prompt.push(v.userMusicId, ...userToks, v.replyMusicId);
+    else prompt.push(v.replyMusicId);
+
+    this.resetCache();
+    this._prefill(prompt);
+    await new Promise((r) => setTimeout(r, 0));
+    const music = await this._generateMusicFromCacheAsync({ temperature, minP, topK, maxNewTokens, rawMode });
+    music.userTokens = userToks;
+    music.state = stateId !== null ? String(state).toLowerCase() : "warm";
+    this.resetCache();
+    return music;
+  }
+
+  async respondToTextAsync(userText = "", options = {}) {
+    const o = (options && typeof options === "object") ? options : {};
+    const onPhase = typeof o.onPhase === "function" ? o.onPhase : null;
+    const state = o.state === undefined ? "warm" : o.state;
+    const textTemp = clampFinite(o.textTemp, 0.48, 0.05, 2.5);
+    const textMinP = clampFinite(o.textMinP, 0.14, 0, 0.95);
+    const textTopK = Math.floor(clampFinite(o.textTopK, 28, 0, this.vocabSize));
+    const repPen = clampFinite(o.repPen, 1.16, 1.0, 2.5);
+    const musicTemp = clampFinite(o.musicTemp, 0.78, 0.05, 2.5);
+    const musicMinP = clampFinite(o.musicMinP, 0.04, 0, 0.95);
+    const musicTopK = Math.floor(clampFinite(o.musicTopK, 32, 0, this.vocabSize));
+    const maxPoemTokens = Math.floor(clampFinite(o.maxPoemTokens, 140, 1, 200));
+    const maxMusicTokens = Math.floor(clampFinite(o.maxMusicTokens, 300, 1, 340));
+    const rawMode = Boolean(o.rawMode);
+
+    const v = this.vocab;
+    const trimmed = String(userText ?? "").trim();
+    if (!trimmed) {
+      return { poem: "", music: await this.respondToMusicAsync([], { state, temperature: musicTemp, rawMode }), state: state || "warm", rawTransitionOk: true };
+    }
+
+    const userIds = v.encodeText(trimmed).slice(0, 64);
+    const stateId = v.stateToId(state);
+    const prompt = [v.bosId];
+    if (stateId !== null) prompt.push(stateId);
+    prompt.push(v.userTextId, ...userIds, v.replyTextId);
+
+    this.resetCache();
+    this._prefill(prompt);
+    if (onPhase) onPhase("verse");
+
+    const poemTokens = [];
+    const allowedText = rawMode ? null : new Uint8Array(this.vocabSize);
+    if (allowedText) {
+      for (let i = 5; i < v.textVocabSize; i++) allowedText[i] = 1;
+      allowedText[v.replyMusicId] = 1;
+    }
+
+    let transitioned = false;
+    for (let step = 0; step < maxPoemTokens && this.cachedTokens.length < this.maxSeqLen - 20; step++) {
+      if (step > 0 && (step % 10) === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      const workLogits = this.workLogits;
+      workLogits.set(this.logits);
+
+      if (!rawMode) {
+        if (poemTokens.length > 0 && v.decodeText(poemTokens.slice(-2)).trim().toLowerCase().endsWith("co")) {
+          const ckId = v.vocab["ck"];
+          if (ckId !== undefined) workLogits[ckId] = -1e30;
+        }
+        if (repPen !== 1.0 && poemTokens.length > 0) {
+          const seen = new Set(poemTokens.slice(-48));
+          for (const tid of seen) {
+            if (tid < 5 || tid >= v.textVocabSize) continue;
+            workLogits[tid] = workLogits[tid] > 0 ? workLogits[tid] / repPen : workLogits[tid] * repPen;
+          }
+        }
+        const plen = poemTokens.length;
+        if (plen >= 2 && poemTokens[plen - 1] === poemTokens[plen - 2]) workLogits[poemTokens[plen - 1]] -= 6.5;
+        if (plen >= 4 && poemTokens[plen - 1] === poemTokens[plen - 3] && poemTokens[plen - 2] === poemTokens[plen - 4]) {
+          workLogits[poemTokens[plen - 2]] -= 6.5;
+        }
+      }
+
+      const nextId = this._sampleFromLogits(workLogits, allowedText, textTemp, textTopK, textMinP, v.replyMusicId);
+      if (nextId === v.replyMusicId) {
+        transitioned = true;
+        this._advance(v.replyMusicId);
+        break;
+      }
+      if (nextId === v.eosId) break;
+      poemTokens.push(nextId);
+      this._advance(nextId);
+    }
+
+    if (!transitioned && !rawMode) this._advance(v.replyMusicId);
+    const poem = v.decodeText(poemTokens).trim();
+    if (onPhase) onPhase("music");
+    await new Promise((r) => setTimeout(r, 0));
+
+    const music = (transitioned || !rawMode)
+      ? await this._generateMusicFromCacheAsync({ temperature: musicTemp, minP: musicMinP, topK: musicTopK, maxNewTokens: maxMusicTokens, rawMode })
+      : { meter: "4/4", stepsPerBar: 16, bpm: 84, bars: 0, firstRem: null, totalSec: 0, barStartSecs: [], notes: [], tokens: [] };
+
+    this.resetCache();
+    return {
+      poem,
+      music,
+      poemTokens,
+      musicTokens: music.tokens,
+      state: stateId !== null ? String(state).toLowerCase() : "warm",
+      rawTransitionOk: transitioned,
+    };
   }
 }

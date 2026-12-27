@@ -1,18 +1,19 @@
 const CACHE_PREFIX = "poeti-2-";
-const CACHE_NAME = "poeti-2-v240";
+const CACHE_NAME = "poeti-2-v241";
+// Keep install cache strictly lightweight (do NOT double-download the 10.3MB .bin on mobile install
+// or intercept cross-origin LFS 302 redirects inside the Service Worker).
 const IMMUTABLE_ASSETS = [
   "./index.html",
-  "./app.js?v=240",
-  "./filecheck.js?v=240",
-  "./poeti2.js?v=240",
-  "./worker.js?v=240",
-  "./synth.js?v=240",
+  "./app.js?v=241",
+  "./filecheck.js?v=241",
+  "./poeti2.js?v=241",
+  "./worker.js?v=241",
+  "./synth.js?v=241",
   "./manifest.json",
   "./icon.svg",
   "./icon-192.png",
   "./icon-512.png",
-  "./poeti_2_vocab.json?v=240",
-  "./poeti_2_f16.bin?v=240",
+  "./poeti_2_vocab.json?v=241",
 ];
 
 self.addEventListener("install", (event) => {

@@ -3,12 +3,12 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=240";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=240";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=241";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=241";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=240";
-const VOCAB_URL = "./poeti_2_vocab.json?v=240";
-const WORKER_URL = "./worker.js?v=240";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=241";
+const VOCAB_URL = "./poeti_2_vocab.json?v=241";
+const WORKER_URL = "./worker.js?v=241";
 const STORAGE_KEY_STATE = "poeti2_vitality_v2";
 const STORAGE_KEY_KEEPSAKES = "poeti2_keepsakes_v2";
 const MAX_KEEPSAKES = 40;
@@ -94,7 +94,7 @@ function clampNum(val, fallback, min, max) {
 // Model Backend (ES Module Web Worker with timeout, auto-recovery & safe direct fallback)
 // ------------------------------------------------------------------
 const WORKER_LOAD_TIMEOUT_MS = 45_000;
-const WORKER_CALL_TIMEOUT_MS = 28_000;
+const WORKER_CALL_TIMEOUT_MS = 18_000;
 
 async function spawnWorkerBackend(onProgress) {
   const worker = new Worker(WORKER_URL, { type: "module" });
@@ -117,6 +117,11 @@ async function spawnWorkerBackend(onProgress) {
       if (onProgress) onProgress(msg.value);
       return;
     }
+    if (msg.type === "phase") {
+      const entry = pending.get(msg.id);
+      if (entry && entry.onPhase) entry.onPhase(msg.phase);
+      return;
+    }
     const entry = pending.get(msg.id);
     if (!entry) return;
     clearTimeout(entry.timer);
@@ -133,7 +138,7 @@ async function spawnWorkerBackend(onProgress) {
     failAll("Worker message deserialization failed");
   };
 
-  const rawCall = (cmd, payload = {}, timeoutMs = WORKER_CALL_TIMEOUT_MS) =>
+  const rawCall = (cmd, payload = {}, timeoutMs = WORKER_CALL_TIMEOUT_MS, onPhase = null) =>
     new Promise((resolve, reject) => {
       if (!alive) {
         reject(new Error("Worker is no longer alive"));
@@ -146,7 +151,7 @@ async function spawnWorkerBackend(onProgress) {
         try { worker.terminate(); } catch (_) {}
         reject(new Error("Worker timed out"));
       }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
+      pending.set(id, { resolve, reject, timer, onPhase });
       try {
         worker.postMessage({ id, cmd, ...payload });
       } catch (err) {
@@ -161,6 +166,10 @@ async function spawnWorkerBackend(onProgress) {
   return {
     mode: "worker",
     isAlive: () => alive,
+    cancel: () => {
+      failAll("Cancelled");
+      try { worker.terminate(); } catch (_) {}
+    },
     terminate: () => {
       alive = false;
       try { worker.terminate(); } catch (_) {}
@@ -174,13 +183,15 @@ async function loadDirectBackend(onProgress) {
   return {
     mode: "direct",
     isAlive: () => true,
+    cancel: () => {},
     terminate: () => {},
-    async call(cmd, payload = {}) {
-      // Yield a frame so mobile UI paints "Listening..." before main-thread fallback inference
+    async call(cmd, payload = {}, _timeoutMs = WORKER_CALL_TIMEOUT_MS, onPhase = null) {
+      // Chunked async inference yields every ~10 tokens so main-thread fallback NEVER freezes mobile UI!
       await new Promise((r) => setTimeout(r, 16));
-      if (cmd === "respondToText") return directModel.respondToText(payload.text, payload.options);
-      if (cmd === "respondToMusic") return directModel.respondToMusic(payload.notes, payload.options);
-      if (cmd === "composeMiniature") return directModel.composeMiniature(payload.options);
+      const opts = { ...(payload.options || {}), onPhase };
+      if (cmd === "respondToText") return directModel.respondToTextAsync(payload.text, opts);
+      if (cmd === "respondToMusic") return directModel.respondToMusicAsync(payload.notes, opts);
+      if (cmd === "composeMiniature") return directModel.respondToMusicAsync([], opts);
       throw new Error(`Unknown command: ${cmd}`);
     },
   };
@@ -201,22 +212,25 @@ async function loadModelBackend(onProgress) {
 
   return {
     get mode() { return active.mode; },
-    async call(cmd, payload = {}) {
+    cancelActive() {
+      try { active.cancel(); } catch (_) {}
+    },
+    async call(cmd, payload = {}, onPhase = null) {
       try {
         if (!active.isAlive()) {
           throw new Error("Worker suspended");
         }
-        return await active.call(cmd, payload);
+        return await active.call(cmd, payload, WORKER_CALL_TIMEOUT_MS, onPhase);
       } catch (firstErr) {
-        // On iOS Safari / mobile browsers, backgrounded Web Workers can be silently killed by memory pressure.
-        // Auto-recover seamlessly by restarting the backend once before failing!
+        if (firstErr && firstErr.message === "Cancelled") throw firstErr;
+        // Auto-recover seamlessly if mobile OS killed a backgrounded Worker
         try { active.terminate(); } catch (_) {}
         try {
           active = typeof Worker !== "undefined" ? await spawnWorkerBackend(null) : await loadDirectBackend(null);
         } catch (_) {
           active = await loadDirectBackend(null);
         }
-        return await active.call(cmd, payload);
+        return await active.call(cmd, payload, WORKER_CALL_TIMEOUT_MS, onPhase);
       }
     },
   };
@@ -384,22 +398,30 @@ function renderCanvas(ts) {
   rafId = requestAnimationFrame(renderCanvas);
 }
 
+function pauseCanvasLoop() {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+}
+
 function startCanvasLoop() {
-  if (!prefersReducedMotion && !document.hidden && rafId === null) {
+  if (!prefersReducedMotion && !document.hidden && !isBusy && rafId === null) {
     rafId = requestAnimationFrame(renderCanvas);
   }
 }
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
+    pauseCanvasLoop();
   } else {
     resizeCanvas();
     startCanvasLoop();
   }
+});
+window.addEventListener("pageshow", () => {
+  resizeCanvas();
+  startCanvasLoop();
 });
 startCanvasLoop();
 
@@ -667,14 +689,19 @@ function setBusy(flag) {
   answerBtn.disabled = flag || !backend || recordedNotes.length === 0;
   listenBtn.disabled = flag || !backend;
   sendBtn.disabled = flag || !backend;
-  // Use readOnly (not disabled) once loaded so iOS Safari inside HF Space iframes
-  // never locks soft-keyboard focus or touch hit-testing after the first submit!
+  // Never toggle readOnly/disabled on notebookInput after boot — prevents iOS Safari iframe focus/touch locks!
   notebookInput.disabled = !backend;
-  notebookInput.readOnly = Boolean(flag);
+  if (flag) {
+    pauseCanvasLoop();
+    stopBtn.disabled = false;
+  } else {
+    startCanvasLoop();
+  }
 }
 
 async function handlePianoAnswer() {
   if (!backend || isBusy || recordedNotes.length === 0) return;
+  synth.stopAll();
   synth.unlockFromGesture();
   clearTimeout(autoAnswerTimer);
   const snapshot = recordedNotes.slice();
@@ -699,9 +726,9 @@ async function handlePianoAnswer() {
       state: usedState,
       createdAt: Date.now(),
     });
-  } catch (_) {
+  } catch (err) {
     motifReadout.textContent = "Play a few notes on the keys, or write a line below.";
-    showToast("Could not compose a reply");
+    if (!err || err.message !== "Cancelled") showToast("Could not compose a reply");
   } finally {
     setBusy(false);
   }
@@ -709,6 +736,7 @@ async function handlePianoAnswer() {
 
 async function handleSilenceMiniature() {
   if (!backend || isBusy) return;
+  synth.stopAll();
   synth.unlockFromGesture();
   clearTimeout(autoAnswerTimer);
   recordedNotes = [];
@@ -731,9 +759,9 @@ async function handleSilenceMiniature() {
       state: usedState,
       createdAt: Date.now(),
     });
-  } catch (_) {
+  } catch (err) {
     motifReadout.textContent = "Play a few notes on the keys, or write a line below.";
-    showToast("Could not compose a miniature");
+    if (!err || err.message !== "Cancelled") showToast("Could not compose a miniature");
   } finally {
     setBusy(false);
   }
@@ -744,7 +772,8 @@ async function handleTextSend(e) {
   if (!backend || isBusy) return;
   const text = notebookInput.value.trim();
   if (!text) return;
-  // Unlock Web Audio synchronously inside the submit gesture BEFORE awaiting Worker inference!
+  // Stop any playing audio BEFORE inference so mobile CPU & Web Audio never contend!
+  synth.stopAll();
   synth.unlockFromGesture();
   try { notebookInput.blur(); } catch (_) {}
   clearTimeout(autoAnswerTimer);
@@ -759,14 +788,21 @@ async function handleTextSend(e) {
   poemBox.classList.add("hidden");
   stageActions.classList.add("hidden");
   whisperMain.textContent = "Listening…";
-  whisperSub.textContent = "Writing a verse and a melody";
+  whisperSub.textContent = "Writing a verse";
 
   const usedState = currentVitalityName;
   try {
-    const res = await backend.call("respondToText", {
-      text,
-      options: { state: usedState, textTemp: 0.48, textMinP: 0.14, musicTemp: 0.78 },
-    });
+    const res = await backend.call(
+      "respondToText",
+      {
+        text,
+        options: { state: usedState, textTemp: 0.48, textMinP: 0.14, musicTemp: 0.78 },
+      },
+      (phase) => {
+        if (!isBusy) return;
+        whisperSub.textContent = phase === "music" ? "Composing piano…" : "Writing a verse…";
+      }
+    );
     savePresenceInteraction();
     playMoment({
       id: "m_" + Date.now(),
@@ -777,9 +813,9 @@ async function handleTextSend(e) {
       state: usedState,
       createdAt: Date.now(),
     });
-  } catch (_) {
+  } catch (err) {
     showIdleWhisper();
-    showToast("Could not compose a reply");
+    if (!err || err.message !== "Cancelled") showToast("Could not compose a reply");
   } finally {
     setBusy(false);
   }
@@ -1154,11 +1190,14 @@ resetDataBtn.onclick = () => {
 answerBtn.onclick = handlePianoAnswer;
 listenBtn.onclick = handleSilenceMiniature;
 stopBtn.onclick = () => {
+  if (isBusy && backend) {
+    backend.cancelActive();
+    setBusy(false);
+  }
   synth.stopAll();
   synth.setVitality(currentVitalityVal);
   lampEl.classList.remove("singing");
   clearModelKeyHighlights();
-  // Reveal any remaining poem lines and settle music-only whisper cleanly
   for (const el of poemBox.querySelectorAll(".poem-line")) {
     el.classList.add("visible");
   }

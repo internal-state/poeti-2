@@ -9,6 +9,10 @@
  * Hardened against malformed inputs (strict finite bounds, note/bar caps, max WAV length 60s).
  */
 
+const IS_MOBILE =
+  typeof navigator !== "undefined" &&
+  (navigator.maxTouchPoints > 0 || /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || ""));
+
 function safeNum(val, fallback, min, max) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
@@ -32,7 +36,9 @@ export class Poeti2Synth {
     this.hammerBuf = null;
     this.vitality = 1.0;
     this.activeTimers = new Set();
-    this.activeNodes = new Set();
+    this.schedulerInterval = null;
+    this.activeVoices = [];
+    this.maxVoices = IS_MOBILE ? 10 : 24;
   }
 
   setVitality(v) {
@@ -52,13 +58,13 @@ export class Poeti2Synth {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AC();
-      const graph = this._buildMasterGraph(this.ctx, this.vitality);
+      const graph = this._buildMasterGraph(this.ctx, this.vitality, IS_MOBILE);
       this.input = graph.input;
       this.master = graph.master;
       this.warmthFilter = graph.warmth;
       this.dryGain = graph.dry;
       this.wetGain = graph.wet;
-      this.hammerBuf = this._makeHammerBuffer(this.ctx);
+      this.hammerBuf = IS_MOBILE ? null : this._makeHammerBuffer(this.ctx);
     }
     if (this.ctx.state === "suspended" || this.ctx.state === "interrupted") {
       this.ctx.resume().catch(() => {});
@@ -81,7 +87,7 @@ export class Poeti2Synth {
     } catch (_) {}
   }
 
-  _buildMasterGraph(ctx, vitality) {
+  _buildMasterGraph(ctx, vitality, useLite = false) {
     const v = safeNum(vitality, 1.0, 0, 1);
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -13;
@@ -104,18 +110,37 @@ export class Poeti2Synth {
     warmth.frequency.value = 3400 + 3000 * v;
     warmth.Q.value = 0.55;
 
-    const reverb = ctx.createConvolver();
-    reverb.buffer = this._makeImpulseResponse(ctx, 1.65, 2.6);
-
     const wet = ctx.createGain();
-    wet.gain.value = 0.50 - 0.24 * v;
+    wet.gain.value = useLite ? (0.34 - 0.12 * v) : (0.50 - 0.24 * v);
     const dry = ctx.createGain();
     dry.gain.value = 0.58 + 0.28 * v;
 
     body.connect(warmth);
     warmth.connect(dry);
-    warmth.connect(reverb);
-    reverb.connect(wet);
+    if (useLite) {
+      // Mobile-safe zero-FFT room ambience: avoids iOS WebKit ConvolverNode audio-thread freezes!
+      const d1 = ctx.createDelay(0.25);
+      d1.delayTime.value = 0.068;
+      const d2 = ctx.createDelay(0.25);
+      d2.delayTime.value = 0.119;
+      const damp = ctx.createBiquadFilter();
+      damp.type = "lowpass";
+      damp.frequency.value = 2200;
+      const fb = ctx.createGain();
+      fb.gain.value = 0.26;
+      warmth.connect(d1);
+      d1.connect(damp);
+      damp.connect(d2);
+      d2.connect(fb);
+      fb.connect(d1);
+      damp.connect(wet);
+      d2.connect(wet);
+    } else {
+      const reverb = ctx.createConvolver();
+      reverb.buffer = this._makeImpulseResponse(ctx, 1.65, 2.6);
+      warmth.connect(reverb);
+      reverb.connect(wet);
+    }
     dry.connect(comp);
     wet.connect(comp);
     comp.connect(master);
@@ -161,12 +186,34 @@ export class Poeti2Synth {
     return 440 * Math.pow(2, (safeNum(midi, 60, 21, 108) - 69) / 12);
   }
 
-  _scheduleNoteOnGraph(ctx, inputNode, hammerBuf, midi, velocity, durSec, t0, voice, vitality, trackNodes) {
+  _disposeVoice(voice, stopNow = false) {
+    if (!voice || voice.disposed) return;
+    voice.disposed = true;
+    const now = this.ctx ? this.ctx.currentTime : 0;
+    if (stopNow) {
+      for (const s of voice.sources) {
+        try { s.stop(now + 0.015); } catch (_) {}
+      }
+    }
+    for (const n of voice.nodes) {
+      try { n.disconnect(); } catch (_) {}
+    }
+    const idx = this.activeVoices.indexOf(voice);
+    if (idx !== -1) this.activeVoices.splice(idx, 1);
+  }
+
+  _scheduleNoteOnGraph(ctx, inputNode, hammerBuf, midi, velocity, durSec, t0, voice, vitality, trackNodes, useLite = false) {
     const safeMidi = safeNum(midi, 60, 24, 108);
     const safeVel = safeNum(velocity, 72, 1, 127);
     const safeDur = safeNum(durSec, 0.6, 0.08, 6.0);
     const safeT0 = safeNum(t0, ctx.currentTime + 0.005, 0, 1e6);
     const safeVit = safeNum(vitality, 1.0, 0, 1);
+
+    if (trackNodes) {
+      while (this.activeVoices.length >= this.maxVoices) {
+        this._disposeVoice(this.activeVoices[0], true);
+      }
+    }
 
     const freq = this.midiToFreq(safeMidi);
     const velNorm = Math.max(0.15, Math.min(1.0, safeVel / 108));
@@ -186,7 +233,7 @@ export class Poeti2Synth {
     noteFilter.Q.value = 0.7;
 
     let noteOut = noteFilter;
-    if (ctx.createStereoPanner) {
+    if (!useLite && ctx.createStereoPanner) {
       const pan = ctx.createStereoPanner();
       pan.pan.setValueAtTime(Math.max(-0.42, Math.min(0.42, (safeMidi - 60) / 48)), safeT0);
       noteFilter.connect(pan);
@@ -197,32 +244,41 @@ export class Poeti2Synth {
     }
 
     const B = safeMidi >= 64 ? 0.00028 : 0.00012;
-    const partials = safeMidi < 56
-      ? [
-          { n: 1, amp: 1.00, decay: 1.00, det: -0.0004 },
-          { n: 1, amp: 0.44 * safeVit + 0.12 * fadeMix, decay: 0.92, det: +0.0005 },
-          { n: 2, amp: 0.54 * safeVit + 0.20 * fadeMix, decay: 0.72, det: 0.0 },
-          { n: 3, amp: 0.26 * safeVit + 0.08 * fadeMix, decay: 0.52, det: 0.0 },
-          { n: 4, amp: 0.13 * safeVit, decay: 0.36, det: 0.0 },
-        ]
-      : [
-          { n: 1, amp: 1.00, decay: 1.00, det: -0.0003 },
-          { n: 1, amp: 0.42 * safeVit + 0.16 * fadeMix, decay: 0.90, det: +0.0004 },
-          { n: 2, amp: 0.35 * safeVit + 0.26 * fadeMix, decay: 0.64, det: 0.0 },
-          { n: 3, amp: 0.14 * safeVit + 0.12 * fadeMix, decay: 0.40, det: 0.0 },
-        ];
-
-    if (fadeMix > 0.12 && safeMidi >= 56) {
-      partials.push({ n: 2.756, amp: 0.14 * fadeMix, decay: 0.28, det: 0.0 });
-      partials.push({ n: 4.0, amp: 0.10 * fadeMix, decay: 0.22, det: 0.0 });
+    let partials;
+    if (useLite) {
+      partials = [
+        { n: 1, amp: 1.00, decay: 1.00, det: 0.0 },
+        { n: 2, amp: 0.40 * safeVit + 0.22 * fadeMix, decay: 0.66, det: 0.0 },
+        { n: 3, amp: 0.15 * safeVit + 0.10 * fadeMix, decay: 0.42, det: 0.0 },
+      ];
+    } else {
+      partials = safeMidi < 56
+        ? [
+            { n: 1, amp: 1.00, decay: 1.00, det: -0.0004 },
+            { n: 1, amp: 0.44 * safeVit + 0.12 * fadeMix, decay: 0.92, det: +0.0005 },
+            { n: 2, amp: 0.54 * safeVit + 0.20 * fadeMix, decay: 0.72, det: 0.0 },
+            { n: 3, amp: 0.26 * safeVit + 0.08 * fadeMix, decay: 0.52, det: 0.0 },
+            { n: 4, amp: 0.13 * safeVit, decay: 0.36, det: 0.0 },
+          ]
+        : [
+            { n: 1, amp: 1.00, decay: 1.00, det: -0.0003 },
+            { n: 1, amp: 0.42 * safeVit + 0.16 * fadeMix, decay: 0.90, det: +0.0004 },
+            { n: 2, amp: 0.35 * safeVit + 0.26 * fadeMix, decay: 0.64, det: 0.0 },
+            { n: 3, amp: 0.14 * safeVit + 0.12 * fadeMix, decay: 0.40, det: 0.0 },
+          ];
+      if (fadeMix > 0.12 && safeMidi >= 56) {
+        partials.push({ n: 2.756, amp: 0.14 * fadeMix, decay: 0.28, det: 0.0 });
+        partials.push({ n: 4.0, amp: 0.10 * fadeMix, decay: 0.22, det: 0.0 });
+      }
     }
 
     const pitchScale = safeMidi < 52 ? 1.35 : safeMidi > 76 ? 0.80 : 1.0;
-    const release = Math.max(0.55, Math.min(3.6, safeDur * (1.55 + 0.35 * fadeMix) * pitchScale));
-    const stopAt = safeT0 + release + 0.08;
+    const maxRel = useLite ? 1.85 : 3.6;
+    const release = Math.max(0.45, Math.min(maxRel, safeDur * (1.45 + 0.30 * fadeMix) * pitchScale));
+    const stopAt = safeT0 + release + 0.06;
 
-    const createdOscs = [];
-    const createdGains = [];
+    const voiceObj = { sources: [], nodes: [noteFilter], disposed: false };
+    if (noteOut !== noteFilter) voiceObj.nodes.push(noteOut);
 
     for (const pt of partials) {
       if (pt.amp < 0.005) continue;
@@ -244,12 +300,11 @@ export class Poeti2Synth {
       g.connect(noteFilter);
       osc.start(safeT0);
       osc.stop(stopAt);
-      createdOscs.push(osc);
-      createdGains.push(g);
-      if (trackNodes) this.activeNodes.add(osc);
+      voiceObj.sources.push(osc);
+      voiceObj.nodes.push(osc, g);
     }
 
-    if (hammerBuf) {
+    if (hammerBuf && !useLite) {
       const hSrc = ctx.createBufferSource();
       hSrc.buffer = hammerBuf;
       const hFilt = ctx.createBiquadFilter();
@@ -262,43 +317,38 @@ export class Poeti2Synth {
       hFilt.connect(hGain);
       hGain.connect(noteFilter);
       hSrc.start(safeT0);
-      if (trackNodes) {
-        this.activeNodes.add(hSrc);
-        hSrc.onended = () => {
-          this.activeNodes.delete(hSrc);
-          hFilt.disconnect();
-          hGain.disconnect();
-        };
-      }
+      voiceObj.sources.push(hSrc);
+      voiceObj.nodes.push(hSrc, hFilt, hGain);
     }
 
-    if (trackNodes && createdOscs.length > 0) {
-      createdOscs[0].onended = () => {
-        for (const o of createdOscs) this.activeNodes.delete(o);
-        for (const g of createdGains) g.disconnect();
-        noteFilter.disconnect();
-        if (noteOut !== noteFilter) noteOut.disconnect();
+    if (trackNodes && voiceObj.sources.length > 0) {
+      this.activeVoices.push(voiceObj);
+      voiceObj.sources[0].onended = () => {
+        this._disposeVoice(voiceObj, false);
       };
     }
   }
 
   playNote(midi, velocity = 72, durSec = 0.8, when = null, voice = "rh", vitalityOverride = null) {
     const ctx = this.ensureContext();
+    if (ctx.state !== "running") return;
     const t0 = when === null ? ctx.currentTime + 0.004 : Math.max(ctx.currentTime + 0.004, safeNum(when, ctx.currentTime + 0.004, 0, 1e6));
     const vit = vitalityOverride === null ? this.vitality : safeNum(vitalityOverride, this.vitality, 0, 1);
-    this._scheduleNoteOnGraph(ctx, this.input, this.hammerBuf, midi, velocity, durSec, t0, voice, vit, true);
+    this._scheduleNoteOnGraph(ctx, this.input, this.hammerBuf, midi, velocity, durSec, t0, voice, vit, true, IS_MOBILE);
   }
 
   stopAll() {
+    if (this.schedulerInterval !== null) {
+      clearInterval(this.schedulerInterval);
+      this.schedulerInterval = null;
+    }
     for (const id of this.activeTimers) clearTimeout(id);
     this.activeTimers.clear();
-    const now = this.ctx ? this.ctx.currentTime : 0;
-    for (const node of this.activeNodes) {
-      try {
-        node.stop(now + 0.02);
-      } catch (_) {}
+    const copy = this.activeVoices.slice();
+    for (const v of copy) {
+      this._disposeVoice(v, true);
     }
-    this.activeNodes.clear();
+    this.activeVoices = [];
   }
 
   _sanitizePiece(piece) {
@@ -349,76 +399,88 @@ export class Poeti2Synth {
       return;
     }
 
-    const ctx = this.ensureContext();
+    this.ensureContext();
     const { spb, maxStep, stretchedTimeSec } = this._computeStretchedSchedule(clean);
     const nBars = Math.min(64, clean.bars);
     const prevVit = this.vitality;
     if (vitalityOverride !== null) this.setVitality(vitalityOverride);
 
     const startWallMs = performance.now() + 80;
-
-    if (onBarStart) {
-      for (let b = 0; b < nBars; b++) {
-        const delayMs = Math.max(0, Math.round(80 + stretchedTimeSec(b * spb) * 1000));
-        const tb = setTimeout(() => {
-          this.activeTimers.delete(tb);
-          onBarStart(b);
-        }, delayMs);
-        this.activeTimers.add(tb);
-      }
+    const barTimes = [];
+    for (let b = 0; b < nBars; b++) {
+      barTimes.push(startWallMs + stretchedTimeSec(b * spb) * 1000);
     }
 
-    // Mobile-safe just-in-time lookahead scheduling: avoids creating 400+ Web Audio nodes
-    // synchronously in one frame (which freezes iOS Safari / low-RAM mobile browsers).
-    const LOOKAHEAD_MS = 120;
-    let maxEndMs = 0;
-    for (const nd of clean.notes) {
+    let maxEndMs = startWallMs + 300;
+    const items = clean.notes.map((nd) => {
       const jitterSec = (Math.random() - 0.5) * 0.011;
       const offsetSec = Math.max(0, stretchedTimeSec(nd.step) + jitterSec);
-      const startDelayMs = Math.max(0, Math.round(80 + offsetSec * 1000));
+      const startMs = startWallMs + offsetSec * 1000;
       const isFinalChord = nd.step >= maxStep - 1;
       const dur = Math.max(0.24, nd.durSec * (isFinalChord ? 1.55 : 1.0));
-      const endDelayMs = startDelayMs + Math.max(150, Math.round(dur * 950));
-      if (endDelayMs > maxEndMs) maxEndMs = endDelayMs;
+      const endMs = startMs + Math.max(150, dur * 950);
+      if (endMs > maxEndMs) maxEndMs = endMs;
+      return {
+        nd,
+        startMs,
+        endMs,
+        dur,
+        vel: isFinalChord ? Math.max(46, nd.velocity - 6) : nd.velocity,
+        audioScheduled: false,
+        uiStarted: false,
+        uiEnded: false,
+      };
+    });
 
-      const vel = isFinalChord ? Math.max(46, nd.velocity - 6) : nd.velocity;
-      const schedDelayMs = Math.max(0, startDelayMs - LOOKAHEAD_MS);
+    const finishAtMs = maxEndMs + 380;
+    let nextBarIdx = 0;
+    const LOOKAHEAD_MS = 110;
 
-      const tAudio = setTimeout(() => {
-        this.activeTimers.delete(tAudio);
-        try {
-          const c = this.ensureContext();
-          // Skip audio creation if browser permanently suspended context; UI callbacks still complete cleanly!
-          if (c.state === "running" || c.state === "suspended") {
-            const remSec = Math.max(0.008, (startWallMs + offsetSec * 1000 - performance.now()) / 1000);
-            this.playNote(nd.pitch, vel, dur, c.currentTime + remSec, nd.voice, vitalityOverride);
+    // Single lightweight interval scheduler (ZERO 200-timer storms, ZERO zombie nodes on suspended AudioContext!)
+    const tick = () => {
+      const now = performance.now();
+
+      if (onBarStart) {
+        while (nextBarIdx < barTimes.length && now >= barTimes[nextBarIdx]) {
+          try { onBarStart(nextBarIdx); } catch (_) {}
+          nextBarIdx++;
+        }
+      }
+
+      const audioRunning = Boolean(this.ctx && this.ctx.state === "running");
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (!it.audioScheduled && now + LOOKAHEAD_MS >= it.startMs) {
+          it.audioScheduled = true;
+          if (audioRunning) {
+            try {
+              const remSec = Math.max(0.008, (it.startMs - now) / 1000);
+              this.playNote(it.nd.pitch, it.vel, it.dur, this.ctx.currentTime + remSec, it.nd.voice, vitalityOverride);
+            } catch (_) {}
           }
-        } catch (_) {}
-      }, schedDelayMs);
-      this.activeTimers.add(tAudio);
-
-      if (onNoteStart) {
-        const t1 = setTimeout(() => {
-          this.activeTimers.delete(t1);
-          onNoteStart(nd);
-        }, startDelayMs);
-        this.activeTimers.add(t1);
+        }
+        if (onNoteStart && !it.uiStarted && now >= it.startMs) {
+          it.uiStarted = true;
+          try { onNoteStart(it.nd); } catch (_) {}
+        }
+        if (onNoteEnd && !it.uiEnded && now >= it.endMs) {
+          it.uiEnded = true;
+          try { onNoteEnd(it.nd); } catch (_) {}
+        }
       }
-      if (onNoteEnd) {
-        const t2 = setTimeout(() => {
-          this.activeTimers.delete(t2);
-          onNoteEnd(nd);
-        }, endDelayMs);
-        this.activeTimers.add(t2);
-      }
-    }
 
-    const tEnd = setTimeout(() => {
-      this.activeTimers.delete(tEnd);
-      if (vitalityOverride !== null) this.setVitality(prevVit);
-      if (onComplete) onComplete();
-    }, maxEndMs + 420);
-    this.activeTimers.add(tEnd);
+      if (now >= finishAtMs) {
+        if (this.schedulerInterval !== null) {
+          clearInterval(this.schedulerInterval);
+          this.schedulerInterval = null;
+        }
+        if (vitalityOverride !== null) this.setVitality(prevVit);
+        if (onComplete) onComplete();
+      }
+    };
+
+    tick();
+    this.schedulerInterval = setInterval(tick, 35);
   }
 
   async renderPieceToWavBlob(piece, vitality = this.vitality) {

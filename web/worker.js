@@ -3,7 +3,7 @@
  * so canvas animations, breathing lamp, and keyboard stay 60fps smooth during composition.
  */
 
-import { Poeti2Model } from "./poeti2.js?v=240";
+import { Poeti2Model } from "./poeti2.js?v=241";
 
 let model = null;
 
@@ -28,13 +28,17 @@ self.onmessage = async (event) => {
       throw new Error("Model is not loaded yet");
     }
 
+    const onPhase = (phase) => self.postMessage({ type: "phase", id, phase });
+
     if (cmd === "respondToText") {
-      const result = model.respondToText(msg.text, msg.options);
+      const result = model.respondToText(msg.text, { ...(msg.options || {}), onPhase });
       self.postMessage({ id, ok: true, result });
     } else if (cmd === "respondToMusic") {
+      onPhase("music");
       const result = model.respondToMusic(msg.notes, msg.options);
       self.postMessage({ id, ok: true, result });
     } else if (cmd === "composeMiniature") {
+      onPhase("music");
       const result = model.composeMiniature(msg.options);
       self.postMessage({ id, ok: true, result });
     } else {

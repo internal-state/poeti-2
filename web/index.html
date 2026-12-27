@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self'; connect-src 'self' https:; object-src 'none'; base-uri 'self'" />
   <title>Poeti 2 — Poetry &amp; Classical Piano</title>
   <meta name="description" content="Poeti 2: a 5.13M-parameter open-weight poetry and classical piano model living offline in your browser." />
   <meta name="theme-color" content="#faf6ef" />
@@ -705,7 +705,7 @@
       <div class="top-links">
         <button class="link-btn" id="openKeepsakesBtn" type="button">keepsakes (<span id="keepsakeCount">0</span>)</button>
         <button class="link-btn" id="openAboutBtn" type="button">about</button>
-        <span class="ver-pill">v2.4</span>
+        <span class="ver-pill">v2.4.1</span>
       </div>
     </header>
 
@@ -843,8 +843,8 @@
           Download the raw FP16 weights &amp; unified vocabulary to run locally anywhere:
         </p>
         <div class="pill-row">
-          <a class="pill" href="./poeti_2_f16.bin?v=240" download="poeti_2_f16.bin" style="text-decoration:none;">poeti_2_f16.bin (10.3 MB)</a>
-          <a class="pill" href="./poeti_2_vocab.json?v=240" download="poeti_2_vocab.json" style="text-decoration:none;">poeti_2_vocab.json</a>
+          <a class="pill" href="./poeti_2_f16.bin?v=241" download="poeti_2_f16.bin" style="text-decoration:none;">poeti_2_f16.bin (10.3 MB)</a>
+          <a class="pill" href="./poeti_2_vocab.json?v=241" download="poeti_2_vocab.json" style="text-decoration:none;">poeti_2_vocab.json</a>
         </div>
       </div>
     </aside>
@@ -853,7 +853,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <noscript><p style="text-align:center;font-family:sans-serif;padding:16px;">Poeti 2 runs locally in your browser and requires JavaScript.</p></noscript>
-  <script src="./filecheck.js?v=240"></script>
-  <script type="module" src="./app.js?v=240"></script>
+  <script src="./filecheck.js?v=241"></script>
+  <script type="module" src="./app.js?v=241"></script>
 </body>
 </html>
