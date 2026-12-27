@@ -60,10 +60,25 @@ export class Poeti2Synth {
       this.wetGain = graph.wet;
       this.hammerBuf = this._makeHammerBuffer(this.ctx);
     }
-    if (this.ctx.state === "suspended") {
+    if (this.ctx.state === "suspended" || this.ctx.state === "interrupted") {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  unlockFromGesture() {
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === "suspended" || ctx.state === "interrupted") {
+        ctx.resume().catch(() => {});
+      }
+      // Play a 1-sample silent buffer inside the user gesture to reliably unlock iOS Safari WebAudio
+      const buf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch (_) {}
   }
 
   _buildMasterGraph(ctx, vitality) {
@@ -90,7 +105,7 @@ export class Poeti2Synth {
     warmth.Q.value = 0.55;
 
     const reverb = ctx.createConvolver();
-    reverb.buffer = this._makeImpulseResponse(ctx, 2.3, 2.5);
+    reverb.buffer = this._makeImpulseResponse(ctx, 1.65, 2.6);
 
     const wet = ctx.createGain();
     wet.gain.value = 0.50 - 0.24 * v;
@@ -335,16 +350,16 @@ export class Poeti2Synth {
     }
 
     const ctx = this.ensureContext();
-    const startAudio = ctx.currentTime + 0.08;
     const { spb, maxStep, stretchedTimeSec } = this._computeStretchedSchedule(clean);
     const nBars = Math.min(64, clean.bars);
     const prevVit = this.vitality;
     if (vitalityOverride !== null) this.setVitality(vitalityOverride);
 
+    const startWallMs = performance.now() + 80;
+
     if (onBarStart) {
       for (let b = 0; b < nBars; b++) {
-        const barTime = startAudio + stretchedTimeSec(b * spb);
-        const delayMs = Math.max(0, Math.round((barTime - ctx.currentTime) * 1000));
+        const delayMs = Math.max(0, Math.round(80 + stretchedTimeSec(b * spb) * 1000));
         const tb = setTimeout(() => {
           this.activeTimers.delete(tb);
           onBarStart(b);
@@ -353,18 +368,34 @@ export class Poeti2Synth {
       }
     }
 
+    // Mobile-safe just-in-time lookahead scheduling: avoids creating 400+ Web Audio nodes
+    // synchronously in one frame (which freezes iOS Safari / low-RAM mobile browsers).
+    const LOOKAHEAD_MS = 120;
     let maxEndMs = 0;
     for (const nd of clean.notes) {
-      const jitter = (Math.random() - 0.5) * 0.011;
-      const baseTime = stretchedTimeSec(nd.step);
-      const when = startAudio + Math.max(0, baseTime + jitter);
+      const jitterSec = (Math.random() - 0.5) * 0.011;
+      const offsetSec = Math.max(0, stretchedTimeSec(nd.step) + jitterSec);
+      const startDelayMs = Math.max(0, Math.round(80 + offsetSec * 1000));
       const isFinalChord = nd.step >= maxStep - 1;
       const dur = Math.max(0.24, nd.durSec * (isFinalChord ? 1.55 : 1.0));
-      this.playNote(nd.pitch, isFinalChord ? Math.max(46, nd.velocity - 6) : nd.velocity, dur, when, nd.voice, vitalityOverride);
-
-      const startDelayMs = Math.max(0, Math.round((when - ctx.currentTime) * 1000));
       const endDelayMs = startDelayMs + Math.max(150, Math.round(dur * 950));
       if (endDelayMs > maxEndMs) maxEndMs = endDelayMs;
+
+      const vel = isFinalChord ? Math.max(46, nd.velocity - 6) : nd.velocity;
+      const schedDelayMs = Math.max(0, startDelayMs - LOOKAHEAD_MS);
+
+      const tAudio = setTimeout(() => {
+        this.activeTimers.delete(tAudio);
+        try {
+          const c = this.ensureContext();
+          // Skip audio creation if browser permanently suspended context; UI callbacks still complete cleanly!
+          if (c.state === "running" || c.state === "suspended") {
+            const remSec = Math.max(0.008, (startWallMs + offsetSec * 1000 - performance.now()) / 1000);
+            this.playNote(nd.pitch, vel, dur, c.currentTime + remSec, nd.voice, vitalityOverride);
+          }
+        } catch (_) {}
+      }, schedDelayMs);
+      this.activeTimers.add(tAudio);
 
       if (onNoteStart) {
         const t1 = setTimeout(() => {

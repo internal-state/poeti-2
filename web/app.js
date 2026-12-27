@@ -3,12 +3,12 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=230";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=230";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=231";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=231";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=230";
-const VOCAB_URL = "./poeti_2_vocab.json?v=230";
-const WORKER_URL = "./worker.js?v=230";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=231";
+const VOCAB_URL = "./poeti_2_vocab.json?v=231";
+const WORKER_URL = "./worker.js?v=231";
 const STORAGE_KEY_STATE = "poeti2_vitality_v2";
 const STORAGE_KEY_KEEPSAKES = "poeti2_keepsakes_v2";
 const MAX_KEEPSAKES = 40;
@@ -91,57 +91,133 @@ function clampNum(val, fallback, min, max) {
 }
 
 // ------------------------------------------------------------------
-// Model Backend (ES Module Web Worker with safe direct fallback)
+// Model Backend (ES Module Web Worker with timeout, auto-recovery & safe direct fallback)
 // ------------------------------------------------------------------
-async function loadModelBackend(onProgress) {
-  if (typeof Worker !== "undefined") {
-    try {
-      const worker = new Worker(WORKER_URL, { type: "module" });
-      let reqId = 1;
-      const pending = new Map();
+const WORKER_LOAD_TIMEOUT_MS = 45_000;
+const WORKER_CALL_TIMEOUT_MS = 28_000;
 
-      worker.onmessage = (ev) => {
-        const msg = ev.data || {};
-        if (msg.type === "progress") {
-          if (onProgress) onProgress(msg.value);
-          return;
-        }
-        const entry = pending.get(msg.id);
-        if (!entry) return;
-        pending.delete(msg.id);
-        if (msg.ok) entry.resolve(msg.result);
-        else entry.reject(new Error(msg.error || "Worker inference failed"));
-      };
+async function spawnWorkerBackend(onProgress) {
+  const worker = new Worker(WORKER_URL, { type: "module" });
+  let reqId = 1;
+  let alive = true;
+  const pending = new Map();
 
-      worker.onerror = (err) => {
-        for (const entry of pending.values()) {
-          entry.reject(new Error(err.message || "Worker error"));
-        }
-        pending.clear();
-      };
-
-      const call = (cmd, payload = {}) =>
-        new Promise((resolve, reject) => {
-          const id = reqId++;
-          pending.set(id, { resolve, reject });
-          worker.postMessage({ id, cmd, ...payload });
-        });
-
-      await call("load", { weightsUrl: WEIGHTS_URL, vocabUrl: VOCAB_URL });
-      return { mode: "worker", call };
-    } catch (_) {
-      // Fallback cleanly to main-thread inference if module workers are blocked
+  const failAll = (reason) => {
+    alive = false;
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
     }
-  }
+    pending.clear();
+  };
 
+  worker.onmessage = (ev) => {
+    const msg = ev.data || {};
+    if (msg.type === "progress") {
+      if (onProgress) onProgress(msg.value);
+      return;
+    }
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pending.delete(msg.id);
+    if (msg.ok) entry.resolve(msg.result);
+    else entry.reject(new Error(msg.error || "Worker inference failed"));
+  };
+
+  worker.onerror = (err) => {
+    failAll((err && err.message) || "Worker crashed");
+  };
+
+  worker.onmessageerror = () => {
+    failAll("Worker message deserialization failed");
+  };
+
+  const rawCall = (cmd, payload = {}, timeoutMs = WORKER_CALL_TIMEOUT_MS) =>
+    new Promise((resolve, reject) => {
+      if (!alive) {
+        reject(new Error("Worker is no longer alive"));
+        return;
+      }
+      const id = reqId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        alive = false;
+        try { worker.terminate(); } catch (_) {}
+        reject(new Error("Worker timed out"));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      try {
+        worker.postMessage({ id, cmd, ...payload });
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(id);
+        alive = false;
+        reject(err);
+      }
+    });
+
+  await rawCall("load", { weightsUrl: WEIGHTS_URL, vocabUrl: VOCAB_URL }, WORKER_LOAD_TIMEOUT_MS);
+  return {
+    mode: "worker",
+    isAlive: () => alive,
+    terminate: () => {
+      alive = false;
+      try { worker.terminate(); } catch (_) {}
+    },
+    call: rawCall,
+  };
+}
+
+async function loadDirectBackend(onProgress) {
   const directModel = await Poeti2Model.load(WEIGHTS_URL, VOCAB_URL, { onProgress });
   return {
     mode: "direct",
+    isAlive: () => true,
+    terminate: () => {},
     async call(cmd, payload = {}) {
+      // Yield a frame so mobile UI paints "Listening..." before main-thread fallback inference
+      await new Promise((r) => setTimeout(r, 16));
       if (cmd === "respondToText") return directModel.respondToText(payload.text, payload.options);
       if (cmd === "respondToMusic") return directModel.respondToMusic(payload.notes, payload.options);
       if (cmd === "composeMiniature") return directModel.composeMiniature(payload.options);
       throw new Error(`Unknown command: ${cmd}`);
+    },
+  };
+}
+
+async function loadModelBackend(onProgress) {
+  let active = null;
+  if (typeof Worker !== "undefined") {
+    try {
+      active = await spawnWorkerBackend(onProgress);
+    } catch (_) {
+      active = null;
+    }
+  }
+  if (!active) {
+    active = await loadDirectBackend(onProgress);
+  }
+
+  return {
+    get mode() { return active.mode; },
+    async call(cmd, payload = {}) {
+      try {
+        if (!active.isAlive()) {
+          throw new Error("Worker suspended");
+        }
+        return await active.call(cmd, payload);
+      } catch (firstErr) {
+        // On iOS Safari / mobile browsers, backgrounded Web Workers can be silently killed by memory pressure.
+        // Auto-recover seamlessly by restarting the backend once before failing!
+        try { active.terminate(); } catch (_) {}
+        try {
+          active = typeof Worker !== "undefined" ? await spawnWorkerBackend(null) : await loadDirectBackend(null);
+        } catch (_) {
+          active = await loadDirectBackend(null);
+        }
+        return await active.call(cmd, payload);
+      }
     },
   };
 }
@@ -241,11 +317,17 @@ const dustMotes = Array.from({ length: 24 }, () => ({
   ph: Math.random() * Math.PI * 2,
 }));
 
+let canvasW = 1;
+let canvasH = 1;
+let rafId = null;
+
 function resizeCanvas() {
   const rect = canvas.getBoundingClientRect();
+  canvasW = Math.max(1, rect.width);
+  canvasH = Math.max(1, rect.height);
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.max(1, Math.round(rect.width * dpr));
-  canvas.height = Math.max(1, Math.round(rect.height * dpr));
+  canvas.width = Math.max(1, Math.round(canvasW * dpr));
+  canvas.height = Math.max(1, Math.round(canvasH * dpr));
   ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 window.addEventListener("resize", resizeCanvas);
@@ -265,46 +347,61 @@ function spawnNoteRibbon(midi, isModel) {
 }
 
 function renderCanvas(ts) {
-  const rect = canvas.getBoundingClientRect();
-  const W = rect.width, H = rect.height;
+  rafId = null;
+  if (document.hidden || prefersReducedMotion) return;
+  const W = canvasW, H = canvasH;
   ctx2d.clearRect(0, 0, W, H);
 
-  if (!prefersReducedMotion) {
-    const dustAlpha = currentVitalityName === "fading" ? 0.34 : currentVitalityName === "quiet" ? 0.16 : 0.07;
-    for (const d of dustMotes) {
-      d.x = (d.x + d.vx + 1) % 1;
-      d.y = (d.y + d.vy + 1) % 1;
-      const tw = 0.55 + 0.45 * Math.sin(ts * 0.0012 + d.ph);
-      ctx2d.fillStyle = `rgba(145, 120, 96, ${(dustAlpha * tw).toFixed(3)})`;
-      ctx2d.beginPath();
-      ctx2d.arc(d.x * W, d.y * H, d.r, 0, Math.PI * 2);
-      ctx2d.fill();
-    }
+  const dustAlpha = currentVitalityName === "fading" ? 0.34 : currentVitalityName === "quiet" ? 0.16 : 0.07;
+  for (const d of dustMotes) {
+    d.x = (d.x + d.vx + 1) % 1;
+    d.y = (d.y + d.vy + 1) % 1;
+    const tw = 0.55 + 0.45 * Math.sin(ts * 0.0012 + d.ph);
+    ctx2d.fillStyle = `rgba(145, 120, 96, ${(dustAlpha * tw).toFixed(3)})`;
+    ctx2d.beginPath();
+    ctx2d.arc(d.x * W, d.y * H, d.r, 0, Math.PI * 2);
+    ctx2d.fill();
+  }
 
-    for (let i = floatingNotes.length - 1; i >= 0; i--) {
-      const p = floatingNotes[i];
-      p.y -= p.vy;
-      p.life -= 0.009;
-      if (p.life <= 0 || p.y < -0.08) {
-        floatingNotes.splice(i, 1);
-        continue;
-      }
-      const px = p.x * W;
-      const py = p.y * H;
-      const alpha = Math.max(0, p.life * (p.isModel ? 0.52 : 0.35));
-      ctx2d.fillStyle = p.isModel
-        ? `rgba(143, 89, 52, ${alpha.toFixed(3)})`
-        : `rgba(50, 43, 37, ${alpha.toFixed(3)})`;
-      ctx2d.beginPath();
-      ctx2d.arc(px, py, p.r * (0.7 + 0.45 * p.life), 0, Math.PI * 2);
-      ctx2d.fill();
+  for (let i = floatingNotes.length - 1; i >= 0; i--) {
+    const p = floatingNotes[i];
+    p.y -= p.vy;
+    p.life -= 0.009;
+    if (p.life <= 0 || p.y < -0.08) {
+      floatingNotes.splice(i, 1);
+      continue;
     }
-    requestAnimationFrame(renderCanvas);
+    const px = p.x * W;
+    const py = p.y * H;
+    const alpha = Math.max(0, p.life * (p.isModel ? 0.52 : 0.35));
+    ctx2d.fillStyle = p.isModel
+      ? `rgba(143, 89, 52, ${alpha.toFixed(3)})`
+      : `rgba(50, 43, 37, ${alpha.toFixed(3)})`;
+    ctx2d.beginPath();
+    ctx2d.arc(px, py, p.r * (0.7 + 0.45 * p.life), 0, Math.PI * 2);
+    ctx2d.fill();
+  }
+  rafId = requestAnimationFrame(renderCanvas);
+}
+
+function startCanvasLoop() {
+  if (!prefersReducedMotion && !document.hidden && rafId === null) {
+    rafId = requestAnimationFrame(renderCanvas);
   }
 }
-if (!prefersReducedMotion) {
-  requestAnimationFrame(renderCanvas);
-}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  } else {
+    resizeCanvas();
+    startCanvasLoop();
+  }
+});
+startCanvasLoop();
 
 // ------------------------------------------------------------------
 // 3-Octave Playable Keyboard (Full Mouse, Touch, Keyboard, ARIA & MIDI)
@@ -570,11 +667,15 @@ function setBusy(flag) {
   answerBtn.disabled = flag || !backend || recordedNotes.length === 0;
   listenBtn.disabled = flag || !backend;
   sendBtn.disabled = flag || !backend;
-  notebookInput.disabled = flag || !backend;
+  // Use readOnly (not disabled) once loaded so iOS Safari inside HF Space iframes
+  // never locks soft-keyboard focus or touch hit-testing after the first submit!
+  notebookInput.disabled = !backend;
+  notebookInput.readOnly = Boolean(flag);
 }
 
 async function handlePianoAnswer() {
   if (!backend || isBusy || recordedNotes.length === 0) return;
+  synth.unlockFromGesture();
   clearTimeout(autoAnswerTimer);
   const snapshot = recordedNotes.slice();
   recordedNotes = [];
@@ -608,6 +709,7 @@ async function handlePianoAnswer() {
 
 async function handleSilenceMiniature() {
   if (!backend || isBusy) return;
+  synth.unlockFromGesture();
   clearTimeout(autoAnswerTimer);
   recordedNotes = [];
   motifReadout.textContent = "Composing a miniature…";
@@ -642,6 +744,9 @@ async function handleTextSend(e) {
   if (!backend || isBusy) return;
   const text = notebookInput.value.trim();
   if (!text) return;
+  // Unlock Web Audio synchronously inside the submit gesture BEFORE awaiting Worker inference!
+  synth.unlockFromGesture();
+  try { notebookInput.blur(); } catch (_) {}
   clearTimeout(autoAnswerTimer);
   recordedNotes = [];
   notebookInput.value = "";
@@ -960,6 +1065,7 @@ function checkPostcardHash() {
 
 playPostcardBtn.onclick = () => {
   if (!pendingSharedMoment) return;
+  synth.unlockFromGesture();
   postcardBanner.classList.add("hidden");
   playMoment(pendingSharedMoment);
 };
@@ -1063,7 +1169,12 @@ stopBtn.onclick = () => {
 };
 notebookForm.onsubmit = handleTextSend;
 
-replayBtn.onclick = () => { if (currentMoment) playMoment(currentMoment); };
+replayBtn.onclick = () => {
+  if (currentMoment) {
+    synth.unlockFromGesture();
+    playMoment(currentMoment);
+  }
+};
 keepBtn.onclick = () => {
   if (!currentMoment) return;
   const list = loadKeepsakes();
