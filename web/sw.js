@@ -1,19 +1,19 @@
 const CACHE_PREFIX = "poeti-2-";
-const CACHE_NAME = "poeti-2-v241";
+const CACHE_NAME = "poeti-2-v250";
 // Keep install cache strictly lightweight (do NOT double-download the 10.3MB .bin on mobile install
 // or intercept cross-origin LFS 302 redirects inside the Service Worker).
 const IMMUTABLE_ASSETS = [
   "./index.html",
-  "./app.js?v=241",
-  "./filecheck.js?v=241",
-  "./poeti2.js?v=241",
-  "./worker.js?v=241",
-  "./synth.js?v=241",
+  "./app.js?v=250",
+  "./filecheck.js?v=250",
+  "./poeti2.js?v=250",
+  "./worker.js?v=250",
+  "./synth.js?v=250",
   "./manifest.json",
   "./icon.svg",
   "./icon-192.png",
   "./icon-512.png",
-  "./poeti_2_vocab.json?v=241",
+  "./poeti_2_vocab.json?v=250",
 ];
 
 self.addEventListener("install", (event) => {
@@ -49,9 +49,9 @@ self.addEventListener("fetch", (event) => {
   // with ignoreSearch offline fallback to cached ./index.html
   if (event.request.mode === "navigate" || reqUrl.pathname.endsWith("/") || reqUrl.pathname.endsWith("/index.html")) {
     event.respondWith(
-      fetch(event.request)
+      fetch(event.request, { cache: "no-cache" })
         .then((res) => {
-          if (res && res.status === 200) {
+          if (res && res.status === 200 && !res.redirected) {
             const clone = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put("./index.html", clone));
           }
@@ -68,9 +68,9 @@ self.addEventListener("fetch", (event) => {
 
   event.respondWith(
     caches.match(event.request).then((cached) => {
-      if (cached) return cached;
+      if (cached && !cached.redirected) return cached;
       return fetch(event.request).then((res) => {
-        if (res && res.status === 200 && res.type === "basic") {
+        if (res && res.status === 200 && res.type === "basic" && !res.redirected) {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
         }

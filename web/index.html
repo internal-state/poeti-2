@@ -515,7 +515,8 @@
       color: var(--warm);
       background: rgba(143, 89, 52, 0.06);
     }
-    .send-btn:disabled {
+    .send-btn:disabled,
+    .send-btn.is-busy {
       opacity: 0.42;
       cursor: default;
     }
@@ -538,17 +539,43 @@
       position: fixed;
       inset: 0;
       background: rgba(35, 28, 22, 0.28);
-      backdrop-filter: blur(2px);
       z-index: 40;
       display: flex;
       justify-content: flex-end;
+      visibility: hidden;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 0.25s ease;
+      transition: opacity 0.25s ease, visibility 0.25s ease;
     }
     .drawer-backdrop.open {
+      visibility: visible;
       opacity: 1;
       pointer-events: auto;
+      backdrop-filter: blur(2px);
+    }
+
+    @media (max-width: 760px) {
+      body {
+        justify-content: flex-start;
+        padding: 12px 14px 28px;
+      }
+      .stage {
+        min-height: 176px;
+        margin-bottom: 12px;
+      }
+      .stage-content {
+        min-height: 132px;
+        padding: 16px 14px;
+      }
+      .keyboard {
+        height: 118px;
+      }
+      .notebook-form {
+        margin-top: 12px;
+      }
+      .drawer-backdrop.open {
+        backdrop-filter: none;
+      }
     }
 
     .drawer {
@@ -705,7 +732,7 @@
       <div class="top-links">
         <button class="link-btn" id="openKeepsakesBtn" type="button">keepsakes (<span id="keepsakeCount">0</span>)</button>
         <button class="link-btn" id="openAboutBtn" type="button">about</button>
-        <span class="ver-pill">v2.4.1</span>
+        <span class="ver-pill">v2.5</span>
       </div>
     </header>
 
@@ -717,11 +744,11 @@
       </div>
     </div>
 
-    <section class="stage" aria-live="polite">
+    <section class="stage">
       <canvas id="ribbon" aria-hidden="true"></canvas>
       <div class="stage-content" id="stageContent">
         <div class="whisper" id="whisperBox">
-          <div id="whisperMain">Waking Poeti 2&hellip;</div>
+          <div id="whisperMain" aria-live="polite">Waking Poeti 2&hellip;</div>
           <div class="whisper-sub" id="whisperSub">Loading 5.13M open weights locally</div>
           <div class="load-bar-wrap" id="loadBarWrap" role="progressbar" aria-label="Loading Poeti 2 weights" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="load-bar" id="loadBar"></div></div>
           <button class="pill hidden" id="retryLoadBtn" type="button" style="margin-top:12px;">retry loading</button>
@@ -757,6 +784,7 @@
         class="notebook-input"
         id="notebookInput"
         type="text"
+        enterkeyhint="send"
         maxlength="160"
         placeholder="Write to her in English… she will answer in verse and piano"
         disabled
@@ -843,8 +871,8 @@
           Download the raw FP16 weights &amp; unified vocabulary to run locally anywhere:
         </p>
         <div class="pill-row">
-          <a class="pill" href="./poeti_2_f16.bin?v=241" download="poeti_2_f16.bin" style="text-decoration:none;">poeti_2_f16.bin (10.3 MB)</a>
-          <a class="pill" href="./poeti_2_vocab.json?v=241" download="poeti_2_vocab.json" style="text-decoration:none;">poeti_2_vocab.json</a>
+          <a class="pill" href="./poeti_2_f16.bin?v=250" download="poeti_2_f16.bin" style="text-decoration:none;">poeti_2_f16.bin (10.3 MB)</a>
+          <a class="pill" href="./poeti_2_vocab.json?v=250" download="poeti_2_vocab.json" style="text-decoration:none;">poeti_2_vocab.json</a>
         </div>
       </div>
     </aside>
@@ -853,7 +881,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <noscript><p style="text-align:center;font-family:sans-serif;padding:16px;">Poeti 2 runs locally in your browser and requires JavaScript.</p></noscript>
-  <script src="./filecheck.js?v=241"></script>
-  <script type="module" src="./app.js?v=241"></script>
+  <script src="./filecheck.js?v=250"></script>
+  <script type="module" src="./app.js?v=250"></script>
 </body>
 </html>

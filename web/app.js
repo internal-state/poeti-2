@@ -3,12 +3,15 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=241";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=241";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=250";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=250";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=241";
-const VOCAB_URL = "./poeti_2_vocab.json?v=241";
-const WORKER_URL = "./worker.js?v=241";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=250";
+const VOCAB_URL = "./poeti_2_vocab.json?v=250";
+const WORKER_URL = "./worker.js?v=250";
+const IS_EMBEDDED = (() => {
+  try { return window.self !== window.top; } catch (_) { return true; }
+})();
 const STORAGE_KEY_STATE = "poeti2_vitality_v2";
 const STORAGE_KEY_KEEPSAKES = "poeti2_keepsakes_v2";
 const MAX_KEEPSAKES = 40;
@@ -91,10 +94,11 @@ function clampNum(val, fallback, min, max) {
 }
 
 // ------------------------------------------------------------------
-// Model Backend (ES Module Web Worker with timeout, auto-recovery & safe direct fallback)
+// Model Backend (ES Module Web Worker with heartbeat watchdog & chunked async fallback)
 // ------------------------------------------------------------------
 const WORKER_LOAD_TIMEOUT_MS = 45_000;
-const WORKER_CALL_TIMEOUT_MS = 18_000;
+const WORKER_IDLE_TIMEOUT_MS = 10_000; // resets on every 12-token heartbeat; detects dead iOS Worker fast!
+const WORKER_HARD_TIMEOUT_MS = 90_000;
 
 async function spawnWorkerBackend(onProgress) {
   const worker = new Worker(WORKER_URL, { type: "module" });
@@ -102,10 +106,15 @@ async function spawnWorkerBackend(onProgress) {
   let alive = true;
   const pending = new Map();
 
+  const clearTimers = (entry) => {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    if (entry.hardTimer) clearTimeout(entry.hardTimer);
+  };
+
   const failAll = (reason) => {
     alive = false;
     for (const entry of pending.values()) {
-      clearTimeout(entry.timer);
+      clearTimers(entry);
       entry.reject(new Error(reason));
     }
     pending.clear();
@@ -117,14 +126,17 @@ async function spawnWorkerBackend(onProgress) {
       if (onProgress) onProgress(msg.value);
       return;
     }
-    if (msg.type === "phase") {
+    if (msg.type === "heartbeat" || msg.type === "phase") {
       const entry = pending.get(msg.id);
-      if (entry && entry.onPhase) entry.onPhase(msg.phase);
+      if (entry) {
+        if (entry.resetIdle) entry.resetIdle();
+        if (msg.type === "phase" && entry.onPhase) entry.onPhase(msg.phase);
+      }
       return;
     }
     const entry = pending.get(msg.id);
     if (!entry) return;
-    clearTimeout(entry.timer);
+    clearTimers(entry);
     pending.delete(msg.id);
     if (msg.ok) entry.resolve(msg.result);
     else entry.reject(new Error(msg.error || "Worker inference failed"));
@@ -138,24 +150,32 @@ async function spawnWorkerBackend(onProgress) {
     failAll("Worker message deserialization failed");
   };
 
-  const rawCall = (cmd, payload = {}, timeoutMs = WORKER_CALL_TIMEOUT_MS, onPhase = null) =>
+  const rawCall = (cmd, payload = {}, timeoutMs = WORKER_IDLE_TIMEOUT_MS, onPhase = null) =>
     new Promise((resolve, reject) => {
       if (!alive) {
         reject(new Error("Worker is no longer alive"));
         return;
       }
       const id = reqId++;
-      const timer = setTimeout(() => {
+      const entry = { resolve, reject, idleTimer: null, hardTimer: null, onPhase, resetIdle: null };
+      const onTimeout = () => {
         pending.delete(id);
+        clearTimers(entry);
         alive = false;
         try { worker.terminate(); } catch (_) {}
         reject(new Error("Worker timed out"));
-      }, timeoutMs);
-      pending.set(id, { resolve, reject, timer, onPhase });
+      };
+      entry.resetIdle = () => {
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        entry.idleTimer = setTimeout(onTimeout, timeoutMs);
+      };
+      entry.resetIdle();
+      entry.hardTimer = setTimeout(onTimeout, Math.max(timeoutMs, WORKER_HARD_TIMEOUT_MS));
+      pending.set(id, entry);
       try {
         worker.postMessage({ id, cmd, ...payload });
       } catch (err) {
-        clearTimeout(timer);
+        clearTimers(entry);
         pending.delete(id);
         alive = false;
         reject(err);
@@ -180,15 +200,18 @@ async function spawnWorkerBackend(onProgress) {
 
 async function loadDirectBackend(onProgress) {
   const directModel = await Poeti2Model.load(WEIGHTS_URL, VOCAB_URL, { onProgress });
+  let cancelToken = 0;
   return {
     mode: "direct",
     isAlive: () => true,
-    cancel: () => {},
-    terminate: () => {},
-    async call(cmd, payload = {}, _timeoutMs = WORKER_CALL_TIMEOUT_MS, onPhase = null) {
-      // Chunked async inference yields every ~10 tokens so main-thread fallback NEVER freezes mobile UI!
+    cancel: () => { cancelToken++; },
+    terminate: () => { cancelToken++; },
+    async call(cmd, payload = {}, _timeoutMs = WORKER_IDLE_TIMEOUT_MS, onPhase = null) {
+      const myToken = ++cancelToken;
+      const shouldCancel = () => myToken !== cancelToken;
       await new Promise((r) => setTimeout(r, 16));
-      const opts = { ...(payload.options || {}), onPhase };
+      if (shouldCancel()) throw new Error("Cancelled");
+      const opts = { ...(payload.options || {}), onPhase, shouldCancel };
       if (cmd === "respondToText") return directModel.respondToTextAsync(payload.text, opts);
       if (cmd === "respondToMusic") return directModel.respondToMusicAsync(payload.notes, opts);
       if (cmd === "composeMiniature") return directModel.respondToMusicAsync([], opts);
@@ -220,9 +243,10 @@ async function loadModelBackend(onProgress) {
         if (!active.isAlive()) {
           throw new Error("Worker suspended");
         }
-        return await active.call(cmd, payload, WORKER_CALL_TIMEOUT_MS, onPhase);
+        return await active.call(cmd, payload, WORKER_IDLE_TIMEOUT_MS, onPhase);
       } catch (firstErr) {
-        if (firstErr && firstErr.message === "Cancelled") throw firstErr;
+        const msg = (firstErr && firstErr.message) || "";
+        if (msg === "Cancelled" || msg === "Worker timed out") throw firstErr;
         // Auto-recover seamlessly if mobile OS killed a backgrounded Worker
         try { active.terminate(); } catch (_) {}
         try {
@@ -230,7 +254,7 @@ async function loadModelBackend(onProgress) {
         } catch (_) {
           active = await loadDirectBackend(null);
         }
-        return await active.call(cmd, payload, WORKER_CALL_TIMEOUT_MS, onPhase);
+        return await active.call(cmd, payload, WORKER_IDLE_TIMEOUT_MS, onPhase);
       }
     },
   };
@@ -493,22 +517,49 @@ function updateMoonlightKeys(pcSet) {
 
 function bindKeyControls(btn, midi) {
   let downAt = 0;
-  let lastPointerDownAt = 0;
+  let lastTriggerAt = 0;
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchTracking = false;
 
   btn.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "touch") {
+      // On mobile touch: do NOT call preventDefault() or trigger on pointerdown,
+      // so vertical/horizontal scrolling never triggers accidental piano notes & auto-answer hijacks!
+      touchTracking = true;
+      touchStartX = e.clientX;
+      touchStartY = e.clientY;
+      downAt = performance.now();
+      return;
+    }
     e.preventDefault();
     downAt = performance.now();
-    lastPointerDownAt = downAt;
+    lastTriggerAt = downAt;
+    synth.unlockFromGesture();
     triggerUserKey(midi, btn);
   });
 
-  // Supports keyboard Enter/Space activation AND programmatic `.click()` without double-firing on mouse!
+  // Supports keyboard Enter/Space activation AND programmatic `.click()` without double-firing!
   btn.addEventListener("click", () => {
-    if (performance.now() - lastPointerDownAt < 350) return;
+    if (performance.now() - lastTriggerAt < 400) return;
+    lastTriggerAt = performance.now();
+    synth.unlockFromGesture();
     triggerUserKey(midi, btn);
   });
 
-  const release = () => {
+  btn.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "touch" && touchTracking) {
+      touchTracking = false;
+      const dist = Math.hypot(e.clientX - touchStartX, e.clientY - touchStartY);
+      if (dist < 12) {
+        // Trigger on pointerup (touchend) so iOS Safari unlocks AudioContext AND scrolls are ignored!
+        lastTriggerAt = performance.now();
+        synth.unlockFromGesture();
+        triggerUserKey(midi, btn);
+      }
+      downAt = 0;
+      return;
+    }
     btn.classList.remove("user-active");
     if (downAt > 0 && recordedNotes.length > 0) {
       const last = recordedNotes[recordedNotes.length - 1];
@@ -517,10 +568,15 @@ function bindKeyControls(btn, midi) {
       }
       downAt = 0;
     }
+  });
+
+  const cancelTouch = () => {
+    touchTracking = false;
+    btn.classList.remove("user-active");
+    downAt = 0;
   };
-  btn.addEventListener("pointerup", release);
-  btn.addEventListener("pointerleave", release);
-  btn.addEventListener("pointercancel", release);
+  btn.addEventListener("pointerleave", cancelTouch);
+  btn.addEventListener("pointercancel", cancelTouch);
 }
 
 function triggerUserKey(midi, btnEl = null) {
@@ -688,9 +744,13 @@ function setBusy(flag) {
   isBusy = flag;
   answerBtn.disabled = flag || !backend || recordedNotes.length === 0;
   listenBtn.disabled = flag || !backend;
-  sendBtn.disabled = flag || !backend;
-  // Never toggle readOnly/disabled on notebookInput after boot — prevents iOS Safari iframe focus/touch locks!
+  // Never toggle disabled/readOnly on notebookInput or sendBtn after boot —
+  // disabling sendBtn synchronously during a mobile touch gesture or blurring inside a
+  // cross-origin HF iframe breaks iOS WebKit touch hit-testing!
   notebookInput.disabled = !backend;
+  sendBtn.disabled = !backend;
+  sendBtn.classList.toggle("is-busy", Boolean(flag));
+  sendBtn.setAttribute("aria-disabled", flag ? "true" : "false");
   if (flag) {
     pauseCanvasLoop();
     stopBtn.disabled = false;
@@ -767,15 +827,21 @@ async function handleSilenceMiniature() {
   }
 }
 
+let lastSendTriggerAt = 0;
+
 async function handleTextSend(e) {
-  e.preventDefault();
+  if (e && typeof e.preventDefault === "function") e.preventDefault();
+  const now = performance.now();
+  if (now - lastSendTriggerAt < 350) return;
   if (!backend || isBusy) return;
   const text = notebookInput.value.trim();
   if (!text) return;
+  lastSendTriggerAt = now;
   // Stop any playing audio BEFORE inference so mobile CPU & Web Audio never contend!
+  // NOTE: Do NOT call notebookInput.blur() — programmatic blur inside cross-origin HF iframes
+  // desynchronizes iOS WebKit's touch hit-testing after Input #1!
   synth.stopAll();
   synth.unlockFromGesture();
-  try { notebookInput.blur(); } catch (_) {}
   clearTimeout(autoAnswerTimer);
   recordedNotes = [];
   notebookInput.value = "";
@@ -1207,6 +1273,34 @@ stopBtn.onclick = () => {
   stopBtn.disabled = true;
 };
 notebookForm.onsubmit = handleTextSend;
+// Critical mobile HF-iframe fix: tapping #sendBtn while #notebookInput is focused causes inp:blur
+// to swallow the synthetic click/submit event inside cross-origin iframes!
+// Preventing default on pointerdown keeps focus intact and submits reliably on the very first tap.
+sendBtn.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "touch") {
+    e.preventDefault();
+    handleTextSend(e);
+  }
+});
+// Clear any pending piano auto-answer when user starts typing so stray scroll taps never hijack text input!
+const cancelPendingPianoForTyping = () => {
+  clearTimeout(autoAnswerTimer);
+  recordedNotes = [];
+  if (backend && !isBusy) answerBtn.disabled = true;
+};
+notebookInput.addEventListener("focus", cancelPendingPianoForTyping);
+notebookInput.addEventListener("input", cancelPendingPianoForTyping);
+
+// One-time document-level touchend/click gesture unlock for iOS WebKit Web Audio
+const unlockAudioOnce = () => {
+  synth.unlockFromGesture();
+  if (synth.ctx && synth.ctx.state === "running") {
+    document.removeEventListener("touchend", unlockAudioOnce, true);
+    document.removeEventListener("click", unlockAudioOnce, true);
+  }
+};
+document.addEventListener("touchend", unlockAudioOnce, true);
+document.addEventListener("click", unlockAudioOnce, true);
 
 replayBtn.onclick = () => {
   if (currentMoment) {
@@ -1245,12 +1339,26 @@ shareBtn.onclick = async () => {
   }
 };
 
-// Offline PWA Service Worker + Install Prompt
-if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("./sw.js").catch(() => {
+// Offline PWA Service Worker (ONLY in standalone top-level window; inside HF Space cross-origin iframes,
+// unregister any stale SW and clear old caches so mobile visitors always receive fresh code immediately!)
+function manageServiceWorker() {
+  if (!("serviceWorker" in navigator)) return;
+  if (IS_EMBEDDED) {
+    navigator.serviceWorker.getRegistrations()
+      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+      .catch(() => {});
+    if (typeof caches !== "undefined") {
+      caches.keys()
+        .then((keys) => Promise.all(keys.filter((k) => k.startsWith("poeti-2-")).map((k) => caches.delete(k))))
+        .catch(() => {});
+    }
+    return;
+  }
+  navigator.serviceWorker.register("./sw.js?v=250", { updateViaCache: "none" }).catch(() => {
     if (offlineBadge) offlineBadge.textContent = "100% local · offline cache unavailable";
   });
 }
+if (IS_EMBEDDED) manageServiceWorker();
 window.addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
   deferredInstallPrompt = e;
@@ -1283,6 +1391,7 @@ async function bootModel() {
     if (!currentMoment) {
       showIdleWhisper();
     }
+    if (!IS_EMBEDDED) manageServiceWorker();
   } catch (err) {
     whisperMain.textContent = "Could not wake Poeti 2.";
     whisperSub.textContent = String((err && err.message) || err);

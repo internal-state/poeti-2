@@ -39,6 +39,7 @@ export class Poeti2Synth {
     this.schedulerInterval = null;
     this.activeVoices = [];
     this.maxVoices = IS_MOBILE ? 10 : 24;
+    this._masterNodes = [];
   }
 
   setVitality(v) {
@@ -64,6 +65,7 @@ export class Poeti2Synth {
       this.warmthFilter = graph.warmth;
       this.dryGain = graph.dry;
       this.wetGain = graph.wet;
+      this._masterNodes = graph.allNodes;
       this.hammerBuf = IS_MOBILE ? null : this._makeHammerBuffer(this.ctx);
     }
     if (this.ctx.state === "suspended" || this.ctx.state === "interrupted") {
@@ -75,6 +77,7 @@ export class Poeti2Synth {
   unlockFromGesture() {
     try {
       const ctx = this.ensureContext();
+      if (ctx.state === "running") return;
       if (ctx.state === "suspended" || ctx.state === "interrupted") {
         ctx.resume().catch(() => {});
       }
@@ -83,6 +86,9 @@ export class Poeti2Synth {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       src.connect(ctx.destination);
+      src.onended = () => {
+        try { src.disconnect(); } catch (_) {}
+      };
       src.start(0);
     } catch (_) {}
   }
@@ -115,6 +121,7 @@ export class Poeti2Synth {
     const dry = ctx.createGain();
     dry.gain.value = 0.58 + 0.28 * v;
 
+    const allNodes = [body, warmth, dry, wet, comp, master];
     body.connect(warmth);
     warmth.connect(dry);
     if (useLite) {
@@ -126,8 +133,9 @@ export class Poeti2Synth {
       const damp = ctx.createBiquadFilter();
       damp.type = "lowpass";
       damp.frequency.value = 2200;
+      damp.Q.value = 0.0;
       const fb = ctx.createGain();
-      fb.gain.value = 0.26;
+      fb.gain.value = 0.24;
       warmth.connect(d1);
       d1.connect(damp);
       damp.connect(d2);
@@ -135,18 +143,20 @@ export class Poeti2Synth {
       fb.connect(d1);
       damp.connect(wet);
       d2.connect(wet);
+      allNodes.push(d1, d2, damp, fb);
     } else {
       const reverb = ctx.createConvolver();
       reverb.buffer = this._makeImpulseResponse(ctx, 1.65, 2.6);
       warmth.connect(reverb);
       reverb.connect(wet);
+      allNodes.push(reverb);
     }
     dry.connect(comp);
     wet.connect(comp);
     comp.connect(master);
     master.connect(ctx.destination);
 
-    return { input: body, master, warmth, dry, wet };
+    return { input: body, master, warmth, dry, wet, allNodes };
   }
 
   _makeHammerBuffer(ctx) {
@@ -187,19 +197,20 @@ export class Poeti2Synth {
   }
 
   _disposeVoice(voice, stopNow = false) {
-    if (!voice || voice.disposed) return;
+    if (!voice) return;
+    const idx = this.activeVoices.indexOf(voice);
+    if (idx !== -1) this.activeVoices.splice(idx, 1);
+    if (voice.disposed) return;
     voice.disposed = true;
-    const now = this.ctx ? this.ctx.currentTime : 0;
-    if (stopNow) {
-      for (const s of voice.sources) {
-        try { s.stop(now + 0.015); } catch (_) {}
+    for (const s of voice.sources) {
+      s.onended = null;
+      if (stopNow) {
+        try { s.stop(); } catch (_) {}
       }
     }
     for (const n of voice.nodes) {
       try { n.disconnect(); } catch (_) {}
     }
-    const idx = this.activeVoices.indexOf(voice);
-    if (idx !== -1) this.activeVoices.splice(idx, 1);
   }
 
   _scheduleNoteOnGraph(ctx, inputNode, hammerBuf, midi, velocity, durSec, t0, voice, vitality, trackNodes, useLite = false) {
@@ -211,7 +222,8 @@ export class Poeti2Synth {
 
     if (trackNodes) {
       while (this.activeVoices.length >= this.maxVoices) {
-        this._disposeVoice(this.activeVoices[0], true);
+        const oldest = this.activeVoices.shift();
+        this._disposeVoice(oldest, true);
       }
     }
 
@@ -452,7 +464,8 @@ export class Poeti2Synth {
         const it = items[i];
         if (!it.audioScheduled && now + LOOKAHEAD_MS >= it.startMs) {
           it.audioScheduled = true;
-          if (audioRunning) {
+          // Skip overdue notes after a timer stall so 40 notes never fire simultaneously in one frame!
+          if (audioRunning && (now - it.startMs) <= 200) {
             try {
               const remSec = Math.max(0.008, (it.startMs - now) / 1000);
               this.playNote(it.nd.pitch, it.vel, it.dur, this.ctx.currentTime + remSec, it.nd.voice, vitalityOverride);
@@ -498,8 +511,8 @@ export class Poeti2Synth {
     const length = Math.ceil(cappedDur * sampleRate);
     const offline = new OfflineAudioContext(2, length, sampleRate);
     const safeVit = safeNum(vitality, 1.0, 0, 1);
-    const graph = this._buildMasterGraph(offline, safeVit);
-    const hammerBuf = this._makeHammerBuffer(offline);
+    const graph = this._buildMasterGraph(offline, safeVit, IS_MOBILE);
+    const hammerBuf = IS_MOBILE ? null : this._makeHammerBuffer(offline);
 
     let scheduledCount = 0;
     for (const nd of clean.notes) {
