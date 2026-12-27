@@ -3,12 +3,12 @@
  * Zero inline scripts, zero dynamic innerHTML, Web Worker inference, hardened localStorage & postcard decoding.
  */
 
-import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=231";
-import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=231";
+import { Poeti2Model, buildMidiFile, detectHarmonyPitchClasses } from "./poeti2.js?v=240";
+import { Poeti2Synth, stateToVitalityValue } from "./synth.js?v=240";
 
-const WEIGHTS_URL = "./poeti_2_f16.bin?v=231";
-const VOCAB_URL = "./poeti_2_vocab.json?v=231";
-const WORKER_URL = "./worker.js?v=231";
+const WEIGHTS_URL = "./poeti_2_f16.bin?v=240";
+const VOCAB_URL = "./poeti_2_vocab.json?v=240";
+const WORKER_URL = "./worker.js?v=240";
 const STORAGE_KEY_STATE = "poeti2_vitality_v2";
 const STORAGE_KEY_KEEPSAKES = "poeti2_keepsakes_v2";
 const MAX_KEEPSAKES = 40;
